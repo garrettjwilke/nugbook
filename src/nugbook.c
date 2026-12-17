@@ -35,6 +35,7 @@
 
 #include "bookio.h"
 #include "epub.h"
+#include "epubtrim.h"
 #include "layout.h"
 
 /* ---- Fonts ---- */
@@ -65,7 +66,6 @@ enum {
 	M_OPEN = 1,
 	M_LIBRARY,
 	M_REMOVE_LIB,
-	M_RESTORE_LIB,
 	M_INFO,
 	M_NEXT_PG,
 	M_PREV_PG,
@@ -182,6 +182,10 @@ static void make_display_name(char *out, size_t cap, const char *loc)
 		len = cap - 1;
 	memcpy(out, base, len);
 	out[len] = '\0';
+	if (len > 4 && ends_with_ci(out, "_opt")) {
+		len -= 4;
+		out[len] = '\0';
+	}
 	for (len = 0; out[len]; len++) {
 		if (out[len] == '_')
 			out[len] = ' ';
@@ -271,9 +275,8 @@ static int nbmarks = 0;
 static struct note_entry *notes = NULL;
 static int nnotes = 0;
 
-/* Library list */
+/* Library list (explicitly added books from /root/.config/nugbook/library) */
 #define MAX_LIB    64
-#define MAX_HIDDEN 32
 struct lib_item {
 	char loc[160];
 	char name[64];
@@ -287,55 +290,6 @@ static struct lib_item *lib_items = NULL;
 static int nlib = 0;
 static int lib_sel = -1;
 static int lib_top = 0;
-
-static char (*hidden_locs)[160] = NULL;
-static int nhidden = 0;
-
-static int is_hidden_loc(const char *loc)
-{
-	int i;
-
-	if (!hidden_locs)
-		return 0;
-	for (i = 0; i < nhidden; i++) {
-		if (strcasecmp_ascii(hidden_locs[i], loc) == 0)
-			return 1;
-	}
-	return 0;
-}
-
-static void hide_loc(const char *loc)
-{
-	if (!loc || !loc[0] || is_hidden_loc(loc))
-		return;
-	if (!hidden_locs) {
-		hidden_locs = (char (*)[160])calloc(MAX_HIDDEN, 160);
-		if (!hidden_locs)
-			return;
-	}
-	if (nhidden >= MAX_HIDDEN)
-		return;
-	strncpy(hidden_locs[nhidden], loc, 159);
-	hidden_locs[nhidden][159] = '\0';
-	nhidden++;
-}
-
-static void unhide_loc(const char *loc)
-{
-	int i;
-
-	if (!hidden_locs || !loc)
-		return;
-	for (i = 0; i < nhidden; ) {
-		if (strcasecmp_ascii(hidden_locs[i], loc) == 0) {
-			if (i + 1 < nhidden)
-				memmove(hidden_locs[i], hidden_locs[i + 1], (size_t)(nhidden - i - 1) * 160u);
-			nhidden--;
-		} else {
-			i++;
-		}
-	}
-}
 
 static void bmark_remove_loc(const char *loc)
 {
@@ -605,14 +559,6 @@ static void prefs_parse(const char *buf, long n)
 				if (loc[0])
 					note_add(loc, ch, off, eoff, snip);
 			}
-		} else if (lend - p > 5 && memcmp(p, "hide=", 5) == 0) {
-			char loc[160];
-			size_t l = (size_t)(lend - (p + 5));
-			if (l >= sizeof(loc)) l = sizeof(loc) - 1;
-			memcpy(loc, p + 5, l);
-			loc[l] = '\0';
-			if (loc[0])
-				hide_loc(loc);
 		}
 		p = nl ? nl + 1 : end;
 	}
@@ -695,21 +641,16 @@ static void prefs_save(void)
 		p = scat(p, "fullscreen="); p = scat(p, pref_fullscreen ? "1\n" : "0\n");
 		write_cfg_file(CFG_PREFS, buf, (size_t)(p - buf));
 
-		/* 2. library (progress + hidden list) */
+		/* 2. library (explicitly added books + reading progress) */
 		buf[0] = '\0';
 		p = buf;
-		for (i = 0; i < nbmarks && (p - buf) < 6000; i++) {
+		for (i = 0; i < nbmarks && (p - buf) < 7900; i++) {
 			p = scat(p, "bm=");
 			fmt_uint(num, (unsigned long)bmarks[i].ch); p = scat(p, num); p = scat(p, "\t");
 			fmt_uint(num, (unsigned long)bmarks[i].off); p = scat(p, num); p = scat(p, "\t");
 			fmt_uint(num, (unsigned long)bmarks[i].pct); p = scat(p, num); p = scat(p, "\t");
 			p = scat(p, bmarks[i].loc); p = scat(p, "\t");
 			p = scat(p, bmarks[i].title); p = scat(p, "\n");
-		}
-		for (i = 0; i < nhidden && (p - buf) < 7950; i++) {
-			p = scat(p, "hide=");
-			p = scat(p, hidden_locs[i]);
-			p = scat(p, "\n");
 		}
 		write_cfg_file(CFG_LIBRARY, buf, (size_t)(p - buf));
 
@@ -743,18 +684,13 @@ static void prefs_save(void)
 		p = scat(p, bmarks[i].loc); p = scat(p, "\t");
 		p = scat(p, bmarks[i].title); p = scat(p, "\n");
 	}
-	for (i = 0; i < nnotes && (p - buf) < 7200; i++) {
+	for (i = 0; i < nnotes && (p - buf) < 7900; i++) {
 		p = scat(p, "note=");
 		fmt_uint(num, (unsigned long)notes[i].ch); p = scat(p, num); p = scat(p, "\t");
 		fmt_uint(num, (unsigned long)notes[i].off); p = scat(p, num); p = scat(p, "\t");
 		fmt_uint(num, (unsigned long)notes[i].end_off); p = scat(p, num); p = scat(p, "\t");
 		p = scat(p, notes[i].loc); p = scat(p, "\t");
 		p = scat(p, notes[i].snippet); p = scat(p, "\n");
-	}
-	for (i = 0; i < nhidden && (p - buf) < 7950; i++) {
-		p = scat(p, "hide=");
-		p = scat(p, hidden_locs[i]);
-		p = scat(p, "\n");
 	}
 	write_cfg_file(PREFS_TMP, buf, (size_t)(p - buf));
 	nug_disk("k\t@0:NugPrefs", NULL, NULL);
@@ -847,7 +783,7 @@ static int open_book_io(const char *loc, uint32_t known_size)
 	return -1;
 }
 
-/* ---- Library scanning ---- */
+/* ---- Explicit Library (only books added/imported by the user) ---- */
 
 static void lib_add(const char *loc, uint32_t sz, char src)
 {
@@ -856,7 +792,7 @@ static void lib_add(const char *loc, uint32_t sz, char src)
 	struct stat st;
 	int have_st = 0;
 
-	if (!loc || !loc[0] || is_hidden_loc(loc))
+	if (!loc || !loc[0])
 		return;
 	if (!lib_items) {
 		lib_items = (struct lib_item *)malloc(sizeof(struct lib_item) * MAX_LIB);
@@ -891,57 +827,6 @@ static void lib_add(const char *loc, uint32_t sz, char src)
 	nlib++;
 }
 
-static void lib_scan_dir(const char *dirp, char src)
-{
-	static char gbuf[512];
-	int fd = open(dirp, O_RDONLY | O_DIRECTORY);
-	int n, i;
-
-	if (fd < 0)
-		return;
-	while ((n = (int)syscall(SYS_getdents64, fd, gbuf, sizeof(gbuf))) > 0) {
-		for (i = 0; i < n; ) {
-			unsigned short rl = *(unsigned short *)(gbuf + i + 16);
-			const char *nm = gbuf + i + 19;
-
-			if (nm[0] != '.' && ends_with_ci(nm, ".epub")) {
-				char full[200];
-				struct stat st;
-				full[0] = '\0';
-				scat(scat(scat(full, dirp), "/"), nm);
-				if (stat(full, &st) == 0 && S_ISREG(st.st_mode))
-					lib_add(full, (uint32_t)st.st_size, src);
-			}
-			i += rl;
-		}
-	}
-	close(fd);
-}
-
-static const char *lib_hfs_prefix = "";
-
-static void lib_hfs_listed(const char *line, void *ctx)
-{
-	int i, k;
-	uint32_t sz = 0;
-
-	(void)ctx;
-	if (line[0] != 'e' || line[1] != '\t' || line[2] == 'd')
-		return;
-	for (i = 0, k = 0; line[i] && k < 4; i++)
-		k += (line[i] == '\t');
-	if (k == 4)
-		sz = (uint32_t)parse_ulong(line + i, NULL);
-	for (; line[i] && k < 5; i++)
-		k += (line[i] == '\t');
-	if (k == 5 && line[i] && ends_with_ci(line + i, ".epub")) {
-		char loc[160];
-		loc[0] = '\0';
-		scat(scat(loc, lib_hfs_prefix), line + i);
-		lib_add(loc, sz, 'p');
-	}
-}
-
 static void lib_refresh(void)
 {
 	int i;
@@ -949,7 +834,6 @@ static void lib_refresh(void)
 	nlib = 0;
 	lib_top = 0;
 
-	/* 1. Previously opened books first (if they still exist or are on HFS) */
 	for (i = 0; i < nbmarks; i++) {
 		const char *l = bmarks[i].loc;
 		if (l[0] == '/') {
@@ -960,32 +844,6 @@ static void lib_refresh(void)
 			lib_add(l, 0, 'p');
 		}
 	}
-
-	/* 2. Scan /root/books (and /root/Books only if distinct from /root/books), plus /root */
-	if (home_mounted()) {
-		struct stat s1, s2;
-		int has_lower = (stat("/root/books", &s1) == 0);
-		if (has_lower)
-			lib_scan_dir("/root/books", 'h');
-		if (stat("/root/Books", &s2) == 0 &&
-		    (!has_lower || s1.st_dev != s2.st_dev || s1.st_ino != s2.st_ino))
-			lib_scan_dir("/root/Books", 'h');
-		lib_scan_dir("/root", 'h');
-	}
-
-	/* 3. Scan HFS @0:Books: */
-	if (get_hfs_vol()[0]) {
-		char req[120], pref[120];
-		pref[0] = '\0';
-		scat(scat(scat(pref, "@0"), get_hfs_vol()), ":Books:");
-		lib_hfs_prefix = pref;
-		req[0] = '\0';
-		scat(scat(req, "l\t"), pref);
-		nug_disk(req, lib_hfs_listed, NULL);
-	}
-
-	/* 4. Scan /tmp */
-	lib_scan_dir("/tmp", 'r');
 
 	if (nlib == 0)
 		lib_sel = -1;
@@ -1071,7 +929,6 @@ static void update_menus(void)
 
 	nug_item_enable(M_LIBRARY, reading);
 	nug_item_enable(M_REMOVE_LIB, view_mode == VIEW_LIBRARY && lib_sel >= 0 && lib_sel < nlib);
-	nug_item_enable(M_RESTORE_LIB, view_mode == VIEW_LIBRARY && nhidden > 0);
 	nug_item_enable(M_INFO, reading);
 	nug_item_enable(NUG_MCOPY, sel);
 
@@ -1104,6 +961,8 @@ static void clear_selection(void)
 }
 
 static void draw_fullscreen_page(const char *flash_msg);
+
+static int bwin_w = 260;
 
 static void busy_show(const char *what, const char *name)
 {
@@ -1140,8 +999,9 @@ static void busy_show(const char *what, const char *name)
 	}
 	scat(msg, "...");
 	bw = nug_text_w(NUG_SYSTEM, msg, (int)strlen(msg)) + 48;
-	if (bw < 180) bw = 180;
+	if (bw < 240) bw = 240;
 	if (bw > nug_screen_w - 24) bw = nug_screen_w - 24;
+	bwin_w = bw;
 	bwin = nug_window(bw, 44, 0, "Please Wait");
 	if (bwin < 0)
 		return;
@@ -1151,6 +1011,22 @@ static void busy_show(const char *what, const char *name)
 		 NUG_SYSTEM, NUG_TEXT_BLACK, msg, (int)strlen(msg));
 	nug_sync();
 	while (nug_event(&ev, 2000) > 0 && !(ev.type == NUG_DONE && ev.x == 2))
+		;
+}
+
+static void busy_update(const char *msg)
+{
+	struct nug_event ev;
+	int bw = bwin_w;
+
+	if (bwin < 0)
+		return;
+	nug_fill(bwin, 0, 0, bw, 44, NUG_WHITE);
+	nug_text(bwin, (bw - nug_text_w(NUG_SYSTEM, msg, (int)strlen(msg))) / 2,
+		 (44 - nug_font_h(NUG_SYSTEM)) / 2,
+		 NUG_SYSTEM, NUG_TEXT_BLACK, msg, (int)strlen(msg));
+	nug_sync();
+	while (nug_event(&ev, 1000) > 0 && !(ev.type == NUG_DONE && ev.x == 2))
 		;
 }
 
@@ -1212,7 +1088,13 @@ static void close_book_to_library(void)
 	update_menus();
 }
 
+static int find_next_toc_ch(int from);
+static int find_prev_toc_ch(int from);
+
 static int run_fullscreen_reading(void);
+static void open_dlg(int kind);
+static char conv_src_loc[160];
+static char save_name[48];
 
 static int open_book(const char *loc, uint32_t known_size)
 {
@@ -1260,9 +1142,26 @@ static int open_book(const char *loc, uint32_t known_size)
 		return -1;
 	}
 
+	/* Check if this EPUB needs optimization (images, fonts, CSS, huge chapters) */
+	if (epub_needs_optimize(&book)) {
+		size_t i;
+		busy_end();
+		strncpy(conv_src_loc, loc, sizeof(conv_src_loc) - 1);
+		conv_src_loc[sizeof(conv_src_loc) - 1] = '\0';
+		/* Suggest clean filename <name>_opt.epub */
+		make_display_name(save_name, sizeof(save_name) - 10, loc);
+		for (i = 0; save_name[i]; i++) {
+			if (save_name[i] == ' ' || save_name[i] == '/' || save_name[i] == ':')
+				save_name[i] = '_';
+		}
+		if (!save_name[0]) strcpy(save_name, "book");
+		scat(save_name, "_opt.epub");
+		open_dlg(5); /* DLG_CONVERT */
+		return 0;
+	}
+
 	strncpy(book_loc, loc, sizeof(book_loc) - 1);
 	book_loc[sizeof(book_loc) - 1] = '\0';
-	unhide_loc(book_loc);
 	book_loaded = 1;
 	view_mode = VIEW_READ;
 
@@ -1624,17 +1523,16 @@ static void draw_library(void)
 	nug_fill(lib_win, 0, LIB_HDR_H - 1, lib_ww, LIB_HDR_H, NUG_BLACK);
 	nug_text(lib_win, 10, 7, NUG_SYSTEM, NUG_TEXT_BLACK, "Library", 7);
 
-	draw_small_btn(lib_win, lib_ww - 256, 5, lib_ww - 200, 22, "Remove");
-	draw_small_btn(lib_win, lib_ww - 194, 5, lib_ww - 134, 22, "Refresh");
-	draw_small_btn(lib_win, lib_ww - 128, 5, lib_ww - 68, 22, "Open...");
+	draw_small_btn(lib_win, lib_ww - 214, 5, lib_ww - 156, 22, "Remove");
+	draw_small_btn(lib_win, lib_ww - 150, 5, lib_ww - 68, 22, "Add Book...");
 	draw_small_btn(lib_win, lib_ww - 62, 5, lib_ww - 8, 22, "Read");
 
 	/* Book list area */
 	nug_fill(lib_win, 0, y0, lib_ww - SB_W, y1, NUG_WHITE);
 
 	if (nlib == 0) {
-		const char *m1 = status_err[0] ? status_err : "No .epub books found in /root/books or HFS Books.";
-		const char *m2 = "Click Open... (or press Cmd-O) to browse for a book.";
+		const char *m1 = status_err[0] ? status_err : "Your library is empty.";
+		const char *m2 = "Click Add Book... (or press Cmd-O) to add an EPUB.";
 		int cy = y0 + (y1 - y0) / 2 - 14;
 		nug_text(lib_win, 14, cy, NUG_MONO, NUG_TEXT_BLACK, m1, (int)strlen(m1));
 		nug_text(lib_win, 14, cy + 18, NUG_MONO, NUG_TEXT_BLACK, m2, (int)strlen(m2));
@@ -1693,7 +1591,7 @@ static void draw_library(void)
 			fmt_uint(num, (unsigned long)nlib);
 			scat(s, num);
 			scat(s, nlib == 1 ? " book" : " books");
-			scat(s, "  |  Double-click to read  |  Cmd-O to browse");
+			scat(s, "  |  Double-click to read  |  Cmd-O to add");
 		}
 		nug_text(lib_win, 8, y1 + 3, NUG_MONO, NUG_TEXT_BLACK, s,
 			 (int)(strlen(s) > (size_t)((lib_ww - 24) / 6) ? (size_t)((lib_ww - 24) / 6) : strlen(s)));
@@ -1802,10 +1700,10 @@ static void draw_read_status(void)
 
 	left[0] = '\0';
 	scat(left, "Ch ");
-	fmt_uint(num, (unsigned long)(cur_ch + 1));
+	fmt_uint(num, (unsigned long)book.chapters[cur_ch].disp_num);
 	scat(left, num);
 	scat(left, "/");
-	fmt_uint(num, (unsigned long)book.nchapters);
+	fmt_uint(num, (unsigned long)(book.ntoc ? book.ntoc : book.nchapters));
 	scat(left, num);
 	scat(left, ": ");
 	scat(left, book.chapters[cur_ch].label);
@@ -2085,9 +1983,9 @@ static void draw_fullscreen_page(const char *flash_msg)
 			scat(left, flash_msg);
 		} else {
 			scat(left, "Ch ");
-			fmt_uint(num, (unsigned long)(cur_ch + 1)); scat(left, num);
+			fmt_uint(num, (unsigned long)book.chapters[cur_ch].disp_num); scat(left, num);
 			scat(left, "/");
-			fmt_uint(num, (unsigned long)book.nchapters); scat(left, num);
+			fmt_uint(num, (unsigned long)(book.ntoc ? book.ntoc : book.nchapters)); scat(left, num);
 			scat(left, ": ");
 			scat(left, book.chapters[cur_ch].label);
 		}
@@ -2170,6 +2068,9 @@ static void reset_window_unzoomed(void)
  * text selection, copy, highlights, bookmarks, and clickable footer.
  * Returns 1 if the app should quit (desktop closed), 0 otherwise.
  */
+static int find_next_toc_ch(int from);
+static int find_prev_toc_ch(int from);
+
 static int run_fullscreen_reading(void)
 {
 	struct fb_fix_screeninfo fix;
@@ -2359,19 +2260,23 @@ static int run_fullscreen_reading(void)
 					fs_scroll_lines(-1);
 					break;
 				case KEY_RIGHTBRACE:
-				case KEY_N:
-					if (cur_ch + 1 < book.nchapters) {
-						load_chapter_at(cur_ch + 1, 0);
+				case KEY_N: {
+					int nxt = find_next_toc_ch(cur_ch);
+					if (nxt >= 0) {
+						load_chapter_at(nxt, 0);
 						draw_fullscreen_page(NULL);
 					}
 					break;
+				}
 				case KEY_LEFTBRACE:
-				case KEY_P:
-					if (cur_ch > 0) {
-						load_chapter_at(cur_ch - 1, 0);
+				case KEY_P: {
+					int prv = find_prev_toc_ch(cur_ch);
+					if (prv >= 0) {
+						load_chapter_at(prv, 0);
 						draw_fullscreen_page(NULL);
 					}
 					break;
+				}
 				case KEY_D:
 					dark_mode = !dark_mode;
 					prefs_save();
@@ -2495,19 +2400,43 @@ static void scroll_lines(int delta)
 static void page_next(void) { scroll_lines(rows > 2 ? rows - 1 : 1); }
 static void page_prev(void) { scroll_lines(-(rows > 2 ? rows - 1 : 1)); }
 
+static int find_next_toc_ch(int from)
+{
+	int i;
+	for (i = from + 1; i < book.nchapters; i++)
+		if (book.chapters[i].in_toc)
+			return i;
+	return -1;
+}
+
+static int find_prev_toc_ch(int from)
+{
+	int i;
+	for (i = from - 1; i >= 0; i--)
+		if (book.chapters[i].in_toc)
+			return i;
+	return -1;
+}
+
 static void next_chapter(void)
 {
-	if (view_mode == VIEW_READ && book_loaded && cur_ch + 1 < book.nchapters) {
-		load_chapter_at(cur_ch + 1, 0);
-		draw_main();
+	if (view_mode == VIEW_READ && book_loaded) {
+		int nxt = find_next_toc_ch(cur_ch);
+		if (nxt >= 0) {
+			load_chapter_at(nxt, 0);
+			draw_main();
+		}
 	}
 }
 
 static void prev_chapter(void)
 {
-	if (view_mode == VIEW_READ && book_loaded && cur_ch > 0) {
-		load_chapter_at(cur_ch - 1, 0);
-		draw_main();
+	if (view_mode == VIEW_READ && book_loaded) {
+		int prv = find_prev_toc_ch(cur_ch);
+		if (prv >= 0) {
+			load_chapter_at(prv, 0);
+			draw_main();
+		}
 	}
 }
 
@@ -2519,7 +2448,7 @@ static void prev_chapter(void)
 #define DLG_LH 14
 #define DLG_NL 9
 
-enum { DLG_NONE, DLG_OPEN, DLG_TOC, DLG_NOTES, DLG_INFO };
+enum { DLG_NONE, DLG_OPEN, DLG_TOC, DLG_NOTES, DLG_INFO, DLG_CONVERT, DLG_SAVE_OPT };
 
 static int dwin = -1;
 static int dkind = DLG_NONE;
@@ -2528,6 +2457,23 @@ static int dsel = -1, dtop = 0;
 /* Filtered indices into notes[] for current book (for DLG_NOTES) */
 static int note_map[MAX_NOTES];
 static int nnote_map = 0;
+
+/* Filtered indices into book.chapters[] for real TOC entries (for DLG_TOC) */
+static int toc_map[EPUB_MAX_CHAPTERS];
+static int ntoc_map = 0;
+
+static void rebuild_toc_map(void)
+{
+	int i;
+
+	ntoc_map = 0;
+	if (!book_loaded)
+		return;
+	for (i = 0; i < book.nchapters && ntoc_map < EPUB_MAX_CHAPTERS; i++) {
+		if (book.chapters[i].in_toc)
+			toc_map[ntoc_map++] = i;
+	}
+}
 
 static void rebuild_note_map(void)
 {
@@ -2676,10 +2622,60 @@ static void open_list_refresh(void)
 
 static int dlg_total_items(void)
 {
-	if (dkind == DLG_OPEN) return ndentries;
-	if (dkind == DLG_TOC) return book.nchapters;
+	if (dkind == DLG_OPEN || dkind == DLG_SAVE_OPT) return ndentries;
+	if (dkind == DLG_TOC) return ntoc_map;
 	if (dkind == DLG_NOTES) return nnote_map;
 	return 0;
+}
+
+static void trim_progress_cb(int done, int total, int part, void *ctx)
+{
+	char msg[56], num[16];
+	(void)ctx;
+	msg[0] = '\0';
+	scat(msg, "Converting ");
+	fmt_uint(num, (unsigned long)done); scat(msg, num);
+	scat(msg, "/");
+	fmt_uint(num, (unsigned long)total); scat(msg, num);
+	if (part > 1) {
+		scat(msg, " (pt ");
+		fmt_uint(num, (unsigned long)part); scat(msg, num);
+		scat(msg, ")");
+	}
+	scat(msg, "...");
+	busy_update(msg);
+}
+
+static void do_convert_and_open(const char *dst_path)
+{
+	char saved_title[EPUB_TITLE_LEN];
+	int err;
+
+	strncpy(saved_title, book.title, sizeof(saved_title) - 1);
+	saved_title[sizeof(saved_title) - 1] = '\0';
+
+	busy_show("Converting ", saved_title);
+	err = epub_trim_to_file(&book, dst_path, trim_progress_cb, NULL);
+	busy_end();
+
+	epub_close(&book);
+	bookio_close(&bio);
+
+	if (err != 0) {
+		status_err[0] = '\0';
+		scat(scat(status_err, "Convert failed: "), epub_trim_strerror(err));
+		view_mode = VIEW_LIBRARY;
+		draw_library();
+		return;
+	}
+
+	/* Add newly converted EPUB to Library with its real title and open it */
+	bmark_record(dst_path, saved_title, 0, 0, 0);
+	prefs_save();
+	lib_refresh();
+	draw_library();
+	open_book(dst_path, 0);
+	draw_main();
 }
 
 static void draw_dlg(void)
@@ -2698,7 +2694,7 @@ static void draw_dlg(void)
 		buf[0] = '\0'; scat(scat(buf, "Author: "), book.author);
 		nug_text(dwin, 14, y, NUG_MONO, NUG_TEXT_BLACK, buf, (int)strlen(buf));
 		y += 18;
-		buf[0] = '\0'; scat(buf, "Chapters: "); fmt_uint(num, (unsigned long)book.nchapters); scat(buf, num);
+		buf[0] = '\0'; scat(buf, "Chapters: "); fmt_uint(num, (unsigned long)(book.ntoc ? book.ntoc : book.nchapters)); scat(buf, num);
 		nug_text(dwin, 14, y, NUG_MONO, NUG_TEXT_BLACK, buf, (int)strlen(buf));
 		y += 18;
 		buf[0] = '\0'; scat(scat(buf, "Current: "), book.chapters[cur_ch].label);
@@ -2715,7 +2711,24 @@ static void draw_dlg(void)
 		return;
 	}
 
-	if (dkind == DLG_OPEN) {
+	if (dkind == DLG_CONVERT) {
+		const char *l1 = "This EPUB needs to be optimized for NugBook.";
+		const char *l2 = "Would you like to convert this EPUB?";
+		nug_text(dwin, 16, 22, NUG_SYSTEM, NUG_TEXT_BLACK, l1, (int)strlen(l1));
+		nug_text(dwin, 16, 44, NUG_SYSTEM, NUG_TEXT_BLACK, l2, (int)strlen(l2));
+		if (book.title[0]) {
+			char sub[64];
+			sub[0] = '\0';
+			scat(scat(sub, "Book: "), book.title);
+			nug_text(dwin, 16, 72, NUG_MONO, NUG_TEXT_BLACK, sub,
+				 (int)(strlen(sub) > 50 ? 50 : strlen(sub)));
+		}
+		draw_button(dwin, DLG_W - 150, 108, DLG_W - 86, 130, "No", 0);
+		draw_button(dwin, DLG_W - 76, 108, DLG_W - 12, 130, "Yes", 1);
+		return;
+	}
+
+	if (dkind == DLG_OPEN || dkind == DLG_SAVE_OPT) {
 		int bx = 10;
 		if (home_mounted()) {
 			nug_fill(dwin, bx, 8, bx + 64, 26, dvol == 'h' ? NUG_BLACK : NUG_WHITE);
@@ -2723,7 +2736,7 @@ static void draw_dlg(void)
 			nug_text(dwin, bx + 12, 10, NUG_SYSTEM, dvol == 'h' ? NUG_TEXT_WHITE : NUG_TEXT_BLACK, "Home", 4);
 			bx += 68;
 		}
-		if (get_hfs_vol()[0]) {
+		if (dkind == DLG_OPEN && get_hfs_vol()[0]) {
 			const char *vn = get_hfs_vol();
 			int vw = nug_text_w(NUG_SYSTEM, vn, (int)strlen(vn)) + 14;
 			if (vw < 60) vw = 60;
@@ -2736,6 +2749,14 @@ static void draw_dlg(void)
 		nug_fill(dwin, bx, 8, bx + 52, 26, dvol == 'r' ? NUG_BLACK : NUG_WHITE);
 		nug_frame(dwin, bx, 8, bx + 52, 26);
 		nug_text(dwin, bx + 10, 10, NUG_SYSTEM, dvol == 'r' ? NUG_TEXT_WHITE : NUG_TEXT_BLACK, "RAM", 3);
+		if (dkind == DLG_SAVE_OPT) {
+			char curp[48];
+			curp[0] = '\0';
+			scat(curp, dvol == 'h' ? "/root/" : "/tmp/");
+			if (dvol == 'h') scat(curp, ddir);
+			nug_text(dwin, bx + 60, 11, NUG_MONO, NUG_TEXT_BLACK, curp,
+				 (int)(strlen(curp) > 28 ? 28 : strlen(curp)));
+		}
 	} else if (dkind == DLG_TOC) {
 		nug_text(dwin, 10, 10, NUG_SYSTEM, NUG_TEXT_BLACK, "Table of Contents:", 18);
 	} else if (dkind == DLG_NOTES) {
@@ -2745,12 +2766,13 @@ static void draw_dlg(void)
 	/* Scrollable list */
 	{
 		int lx0 = 10, lx1 = DLG_W - 26;
-		int ly0 = DLG_LY, ly1 = DLG_LY + DLG_NL * DLG_LH + 2;
+		int nl = (dkind == DLG_SAVE_OPT) ? 7 : DLG_NL;
+		int ly0 = DLG_LY, ly1 = DLG_LY + nl * DLG_LH + 2;
 		int total = dlg_total_items();
 
 		nug_frame(dwin, lx0, ly0, lx1, ly1);
 
-		for (i = 0; i < DLG_NL; i++) {
+		for (i = 0; i < nl; i++) {
 			int idx = dtop + i;
 			int ry = ly0 + 1 + i * DLG_LH;
 			int sel = (idx == dsel);
@@ -2760,12 +2782,12 @@ static void draw_dlg(void)
 				break;
 			nug_fill(dwin, lx0 + 1, ry, lx1 - 1, ry + DLG_LH, sel ? NUG_BLACK : NUG_WHITE);
 			line[0] = '\0';
-			if (dkind == DLG_OPEN) {
+			if (dkind == DLG_OPEN || dkind == DLG_SAVE_OPT) {
 				if (dentries[idx].kind == 2) scat(line, "[..] (Up)");
 				else if (dentries[idx].kind == 1) scat(scat(scat(line, "["), dentries[idx].name), "]");
 				else scat(line, dentries[idx].name);
 			} else if (dkind == DLG_TOC) {
-				scat(line, book.chapters[idx].label);
+				scat(line, book.chapters[toc_map[idx]].label);
 			} else if (dkind == DLG_NOTES) {
 				const struct note_entry *ne = &notes[note_map[idx]];
 				scat(line, ne->end_off > ne->off ? "[HL] Ch" : "[BM] Ch");
@@ -2795,11 +2817,26 @@ static void draw_dlg(void)
 		nug_text(dwin, lx1 + 5, ly1 - 14, NUG_MONO, NUG_TEXT_BLACK, "v", 1);
 	}
 
+	if (dkind == DLG_SAVE_OPT) {
+		int fy = DLG_LY + 7 * DLG_LH + 12;
+		nug_text(dwin, 10, fy + 3, NUG_SYSTEM, NUG_TEXT_BLACK, "Save as:", 8);
+		nug_fill(dwin, 74, fy, DLG_W - 12, fy + 18, NUG_WHITE);
+		nug_frame(dwin, 74, fy, DLG_W - 12, fy + 18);
+		nug_text(dwin, 78, fy + 3, NUG_MONO, NUG_TEXT_BLACK, save_name,
+			 (int)(strlen(save_name) > 40 ? 40 : strlen(save_name)));
+		/* Caret */
+		{
+			int cx = 78 + (int)(strlen(save_name) > 40 ? 40 : strlen(save_name)) * 6;
+			if (cx < DLG_W - 15)
+				nug_fill(dwin, cx, fy + 2, cx + 2, fy + 16, NUG_BLACK);
+		}
+	}
+
 	if (dkind == DLG_NOTES)
 		draw_button(dwin, 10, DLG_H - 34, 78, DLG_H - 12, "Delete", 0);
 	draw_button(dwin, DLG_W - 150, DLG_H - 34, DLG_W - 86, DLG_H - 12, "Cancel", 0);
 	draw_button(dwin, DLG_W - 76, DLG_H - 34, DLG_W - 12, DLG_H - 12,
-		    dkind == DLG_OPEN ? "Open" : "Go", 1);
+		    dkind == DLG_OPEN ? "Open" : dkind == DLG_SAVE_OPT ? "Save" : "Go", 1);
 }
 
 static void close_dlg(void)
@@ -2813,9 +2850,12 @@ static void close_dlg(void)
 
 static void open_dlg(int kind)
 {
-	const char *title = kind == DLG_OPEN  ? "Open Book" :
-			    kind == DLG_TOC   ? "Table of Contents" :
-			    kind == DLG_NOTES ? "Bookmarks & Highlights" : "Book Info";
+	const char *title = kind == DLG_OPEN     ? "Open Book" :
+			    kind == DLG_TOC      ? "Table of Contents" :
+			    kind == DLG_NOTES    ? "Bookmarks & Highlights" :
+			    kind == DLG_CONVERT  ? "Optimize EPUB" :
+			    kind == DLG_SAVE_OPT ? "Save Optimized EPUB" : "Book Info";
+	int dh = (kind == DLG_CONVERT) ? 142 : DLG_H;
 
 	close_dlg();
 	dkind = kind;
@@ -2823,18 +2863,41 @@ static void open_dlg(int kind)
 		dvol = home_mounted() ? 'h' : (get_hfs_vol()[0] ? 'p' : 'r');
 		ddir[0] = '\0';
 		open_list_refresh();
+	} else if (kind == DLG_SAVE_OPT) {
+		struct stat st;
+		dvol = home_mounted() ? 'h' : 'r';
+		ddir[0] = '\0';
+		if (dvol == 'h' && stat("/root/books", &st) == 0 && S_ISDIR(st.st_mode))
+			strcpy(ddir, "books/");
+		open_list_refresh();
 	} else if (kind == DLG_TOC) {
-		dsel = cur_ch;
-		dtop = cur_ch > 3 ? cur_ch - 3 : 0;
-		if (dtop > book.nchapters - DLG_NL)
-			dtop = book.nchapters - DLG_NL;
+		int i;
+		rebuild_toc_map();
+		dsel = 0;
+		for (i = 0; i < ntoc_map; i++) {
+			if (toc_map[i] <= cur_ch)
+				dsel = i;
+		}
+		dtop = dsel > 3 ? dsel - 3 : 0;
+		if (dtop > ntoc_map - DLG_NL)
+			dtop = ntoc_map - DLG_NL;
 		if (dtop < 0) dtop = 0;
 	} else if (kind == DLG_NOTES) {
 		dsel = 0;
 		dtop = 0;
 		rebuild_note_map();
 	}
-	dwin = nug_window(DLG_W, DLG_H, NUG_REDRAWS, title);
+	dwin = nug_window(DLG_W, dh, NUG_REDRAWS, title);
+}
+
+static void cancel_convert_if_needed(void)
+{
+	if (dkind == DLG_CONVERT || dkind == DLG_SAVE_OPT) {
+		epub_close(&book);
+		bookio_close(&bio);
+		book_loaded = 0;
+		view_mode = VIEW_LIBRARY;
+	}
 }
 
 static void dlg_activate_selection(void)
@@ -2843,9 +2906,28 @@ static void dlg_activate_selection(void)
 		close_dlg();
 		return;
 	}
+	if (dkind == DLG_CONVERT) {
+		open_dlg(DLG_SAVE_OPT);
+		return;
+	}
+	if (dkind == DLG_SAVE_OPT) {
+		char dst[160];
+		if (!save_name[0])
+			return;
+		if (!ends_with_ci(save_name, ".epub") && strlen(save_name) + 5 < sizeof(save_name))
+			scat(save_name, ".epub");
+		dst[0] = '\0';
+		if (dvol == 'h')
+			scat(scat(scat(dst, "/root/"), ddir), save_name);
+		else
+			scat(scat(dst, "/tmp/"), save_name);
+		close_dlg();
+		do_convert_and_open(dst);
+		return;
+	}
 	if (dkind == DLG_TOC) {
-		if (dsel >= 0 && dsel < book.nchapters) {
-			int ch = dsel;
+		if (dsel >= 0 && dsel < ntoc_map) {
+			int ch = toc_map[dsel];
 			close_dlg();
 			load_chapter_at(ch, 0);
 			draw_main();
@@ -2902,6 +2984,7 @@ static void handle_dlg_event(const struct nug_event *e)
 	int total = dlg_total_items();
 
 	if (e->type == NUG_CLOSED) {
+		cancel_convert_if_needed();
 		close_dlg();
 		return;
 	}
@@ -2915,15 +2998,32 @@ static void handle_dlg_event(const struct nug_event *e)
 		if (e->key[0] == '\r' || e->key[0] == '\n') {
 			dlg_activate_selection();
 		} else if (e->key[0] == 27 && e->n == 1) {
+			cancel_convert_if_needed();
 			close_dlg();
+		} else if (dkind == DLG_SAVE_OPT && (e->key[0] == '\b' || e->key[0] == 127)) {
+			size_t l = strlen(save_name);
+			if (l > 0) {
+				save_name[l - 1] = '\0';
+				draw_dlg();
+			}
+		} else if (dkind == DLG_SAVE_OPT && e->n == 1 &&
+			   (unsigned char)e->key[0] >= 32 && (unsigned char)e->key[0] < 127 &&
+			   e->key[0] != '/' && e->key[0] != ':') {
+			size_t l = strlen(save_name);
+			if (l + 1 < sizeof(save_name)) {
+				save_name[l] = e->key[0];
+				save_name[l + 1] = '\0';
+				draw_dlg();
+			}
 		} else if (e->n == 3 && e->key[0] == 27 && e->key[1] == '[') {
+			int nl = (dkind == DLG_SAVE_OPT) ? 7 : DLG_NL;
 			if (e->key[2] == 'A' && dsel > 0) {
 				dsel--;
 				if (dsel < dtop) dtop = dsel;
 				draw_dlg();
 			} else if (e->key[2] == 'B' && dsel + 1 < total) {
 				dsel++;
-				if (dsel >= dtop + DLG_NL) dtop = dsel - DLG_NL + 1;
+				if (dsel >= dtop + nl) dtop = dsel - nl + 1;
 				draw_dlg();
 			}
 		}
@@ -2932,12 +3032,25 @@ static void handle_dlg_event(const struct nug_event *e)
 	if (e->type == NUG_DOWN) {
 		int x = e->x, y = e->y;
 
+		if (dkind == DLG_CONVERT) {
+			if (y >= 106 && y <= 132) {
+				if (x >= DLG_W - 78 && x <= DLG_W - 10) {
+					open_dlg(DLG_SAVE_OPT);
+				} else if (x >= DLG_W - 152 && x <= DLG_W - 84) {
+					cancel_convert_if_needed();
+					close_dlg();
+				}
+			}
+			return;
+		}
+
 		if (y >= DLG_H - 36 && y <= DLG_H - 10) {
 			if (x >= DLG_W - 78 && x <= DLG_W - 10) {
 				dlg_activate_selection();
 				return;
 			}
 			if (dkind != DLG_INFO && x >= DLG_W - 152 && x <= DLG_W - 84) {
+				cancel_convert_if_needed();
 				close_dlg();
 				return;
 			}
@@ -2953,7 +3066,7 @@ static void handle_dlg_event(const struct nug_event *e)
 		if (dkind == DLG_INFO)
 			return;
 
-		if (dkind == DLG_OPEN && y >= 8 && y <= 26) {
+		if ((dkind == DLG_OPEN || dkind == DLG_SAVE_OPT) && y >= 8 && y <= 26) {
 			int bx = 10;
 			if (home_mounted()) {
 				if (x >= bx && x < bx + 64) {
@@ -2962,7 +3075,7 @@ static void handle_dlg_event(const struct nug_event *e)
 				}
 				bx += 68;
 			}
-			if (get_hfs_vol()[0]) {
+			if (dkind == DLG_OPEN && get_hfs_vol()[0]) {
 				const char *vn = get_hfs_vol();
 				int vw = nug_text_w(NUG_SYSTEM, vn, (int)strlen(vn)) + 14;
 				if (vw < 60) vw = 60;
@@ -2981,16 +3094,36 @@ static void handle_dlg_event(const struct nug_event *e)
 
 		{
 			int lx0 = 10, lx1 = DLG_W - 26;
-			int ly0 = DLG_LY, ly1 = DLG_LY + DLG_NL * DLG_LH + 2;
+			int nl = (dkind == DLG_SAVE_OPT) ? 7 : DLG_NL;
+			int ly0 = DLG_LY, ly1 = DLG_LY + nl * DLG_LH + 2;
 
 			if (x >= lx0 && x < lx1 && y >= ly0 && y < ly1) {
 				int idx = dtop + (y - ly0 - 1) / DLG_LH;
 				if (idx >= 0 && idx < total) {
 					dsel = idx;
-					if (e->clicks >= 2)
-						dlg_activate_selection();
-					else
+					if (dkind == DLG_SAVE_OPT) {
+						/* Double-click folder to navigate into it */
+						if (e->clicks >= 2 && dentries[idx].kind != 0) {
+							struct dentry de = dentries[idx];
+							if (de.kind == 2) {
+								size_t l = strlen(ddir);
+								if (l > 0 && ddir[l - 1] == '/') ddir[--l] = '\0';
+								while (l > 0 && ddir[l - 1] != '/') ddir[--l] = '\0';
+							} else if (de.kind == 1 && strlen(ddir) + strlen(de.name) + 2 < sizeof(ddir)) {
+								size_t l;
+								scat(ddir, de.name);
+								l = strlen(ddir);
+								ddir[l] = '/';
+								ddir[l + 1] = '\0';
+							}
+							open_list_refresh();
+						}
 						draw_dlg();
+					} else if (e->clicks >= 2) {
+						dlg_activate_selection();
+					} else {
+						draw_dlg();
+					}
 				}
 				return;
 			}
@@ -2998,14 +3131,14 @@ static void handle_dlg_event(const struct nug_event *e)
 				if (y < ly0 + 16) {
 					if (dtop > 0) { dtop--; draw_dlg(); }
 				} else if (y >= ly1 - 16) {
-					if (dtop + DLG_NL < total) { dtop++; draw_dlg(); }
+					if (dtop + nl < total) { dtop++; draw_dlg(); }
 				} else if (y < (ly0 + ly1) / 2) {
-					dtop -= DLG_NL - 1;
+					dtop -= nl - 1;
 					if (dtop < 0) dtop = 0;
 					draw_dlg();
 				} else {
-					dtop += DLG_NL - 1;
-					if (dtop > total - DLG_NL) dtop = total - DLG_NL;
+					dtop += nl - 1;
+					if (dtop > total - nl) dtop = total - nl;
 					if (dtop < 0) dtop = 0;
 					draw_dlg();
 				}
@@ -3075,21 +3208,11 @@ static void lib_remove_selected(void)
 {
 	if (view_mode != VIEW_LIBRARY || lib_sel < 0 || lib_sel >= nlib)
 		return;
-	hide_loc(lib_items[lib_sel].loc);
 	bmark_remove_loc(lib_items[lib_sel].loc);
 	prefs_save();
 	lib_refresh();
 	update_menus();
-	draw_main();
-}
-
-static void lib_restore_hidden(void)
-{
-	nhidden = 0;
-	prefs_save();
-	lib_refresh();
-	update_menus();
-	draw_main();
+	draw_library();
 }
 
 static void handle_menu(int id)
@@ -3106,9 +3229,6 @@ static void handle_menu(int id)
 		break;
 	case M_REMOVE_LIB:
 		lib_remove_selected();
-		break;
-	case M_RESTORE_LIB:
-		lib_restore_hidden();
 		break;
 	case M_INFO:
 		if (view_mode == VIEW_READ && book_loaded)
@@ -3265,10 +3385,9 @@ static void setup_menus(void)
 {
 	int m_go, m_notes, m_view;
 
-	nug_item(NUG_FILE, "Open...", M_OPEN, 'O');
+	nug_item(NUG_FILE, "Add Book...", M_OPEN, 'O');
 	nug_item(NUG_FILE, "Back to Library", M_LIBRARY, 0);
 	nug_item(NUG_FILE, "Remove from Library", M_REMOVE_LIB, 0);
-	nug_item(NUG_FILE, "Restore Removed Books", M_RESTORE_LIB, 0);
 	nug_item(NUG_FILE, "Book Info...", M_INFO, 'I');
 	nug_item(NUG_FILE, "-", 0, 0);
 
@@ -3406,13 +3525,9 @@ int main(int argc, char **argv)
 				view_mode = VIEW_LIBRARY;
 				update_menus();
 				if (e.y < LIB_HDR_H) {
-					if (e.x >= lib_ww - 256 && e.x <= lib_ww - 200) {
+					if (e.x >= lib_ww - 214 && e.x <= lib_ww - 156) {
 						lib_remove_selected();
-					} else if (e.x >= lib_ww - 194 && e.x <= lib_ww - 134) {
-						lib_refresh();
-						update_menus();
-						draw_library();
-					} else if (e.x >= lib_ww - 128 && e.x <= lib_ww - 68) {
+					} else if (e.x >= lib_ww - 150 && e.x <= lib_ww - 68) {
 						open_dlg(DLG_OPEN);
 					} else if (e.x >= lib_ww - 62 && e.x <= lib_ww - 8) {
 						lib_open_selected();
@@ -3560,7 +3675,6 @@ done:
 	free(bmarks);
 	free(notes);
 	free(lib_items);
-	free(hidden_locs);
 	layout_free(&lay);
 	epub_chapter_free(&chap);
 	epub_close(&book);

@@ -1,17 +1,22 @@
 #include "inflate.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /*
- * Compact, zero-malloc RFC 1951 raw DEFLATE decompressor.
- * Follows the canonical Huffman algorithm (similar to Mark Adler's puff).
+ * Compact RFC 1951 raw DEFLATE decompressor.
+ * Supports both in-memory (nug_inflate) and low-RAM 32 KB sliding-window
+ * streaming (nug_inflate_stream).
  */
 
-#define MAXBITS 15
+#define MAXBITS   15
 #define MAXLCODES 286
 #define MAXDCODES 30
-#define MAXCODES (MAXLCODES + MAXDCODES)
+#define MAXCODES  (MAXLCODES + MAXDCODES)
 #define FIXLCODES 288
+#define WIN_SIZE  32768u
+#define WIN_MASK  32767u
+#define IN_CHUNK  4096u
 
 struct huff {
 	short count[MAXBITS + 1];
@@ -19,31 +24,99 @@ struct huff {
 };
 
 struct inf_state {
+	/* Input (either direct buffer or streaming callback) */
 	const unsigned char *in;
 	size_t in_len;
 	size_t in_pos;
+	inf_read_fn read_cb;
+	unsigned char *in_buf;
 
+	/* Output (either direct buffer or 32 KB ring window + callback) */
 	unsigned char *out;
 	size_t out_cap;
 	size_t out_pos;
+	inf_write_fn write_cb;
+	unsigned char *win;
+	size_t win_pos;
+	size_t win_flushed;
+	size_t total_out;
+
+	void *ctx;
 
 	unsigned long bitbuf;
 	int bitcnt;
 };
+
+static int next_byte(struct inf_state *s)
+{
+	if (s->in_pos >= s->in_len) {
+		if (!s->read_cb)
+			return -1;
+		{
+			long got = s->read_cb(s->in_buf, IN_CHUNK, s->ctx);
+			if (got <= 0)
+				return -1;
+			s->in = s->in_buf;
+			s->in_len = (size_t)got;
+			s->in_pos = 0;
+		}
+	}
+	return (int)s->in[s->in_pos++];
+}
 
 static int bits(struct inf_state *s, int need)
 {
 	unsigned long val = s->bitbuf;
 
 	while (s->bitcnt < need) {
-		if (s->in_pos >= s->in_len)
+		int b = next_byte(s);
+		if (b < 0)
 			return -1;
-		val |= (unsigned long)s->in[s->in_pos++] << s->bitcnt;
+		val |= (unsigned long)b << s->bitcnt;
 		s->bitcnt += 8;
 	}
 	s->bitbuf = val >> need;
 	s->bitcnt -= need;
 	return (int)(val & ((1UL << need) - 1UL));
+}
+
+static int flush_window(struct inf_state *s)
+{
+	if (!s->write_cb || s->win_pos == s->win_flushed)
+		return 0;
+	if (s->win_pos > s->win_flushed) {
+		if (s->write_cb(s->win + s->win_flushed, s->win_pos - s->win_flushed, s->ctx) != 0)
+			return -1;
+	} else {
+		if (s->write_cb(s->win + s->win_flushed, WIN_SIZE - s->win_flushed, s->ctx) != 0)
+			return -1;
+		if (s->win_pos > 0 && s->write_cb(s->win, s->win_pos, s->ctx) != 0)
+			return -1;
+	}
+	s->win_flushed = s->win_pos;
+	return 0;
+}
+
+static int put_byte(struct inf_state *s, unsigned char c)
+{
+	if (s->write_cb) {
+		s->win[s->win_pos] = c;
+		s->win_pos = (s->win_pos + 1u) & WIN_MASK;
+		s->total_out++;
+		if (s->win_pos == s->win_flushed) {
+			/* Ring buffer full (32 KB produced since last flush): flush all */
+			if (s->write_cb(s->win + s->win_flushed, WIN_SIZE - s->win_flushed, s->ctx) != 0)
+				return -1;
+			if (s->win_pos > 0 && s->write_cb(s->win, s->win_pos, s->ctx) != 0)
+				return -1;
+			s->win_flushed = s->win_pos;
+		}
+		return 0;
+	}
+	if (s->out_pos >= s->out_cap)
+		return -2;
+	s->out[s->out_pos++] = c;
+	return 0;
 }
 
 static int construct(struct huff *h, const short *length, int n)
@@ -101,24 +174,26 @@ static int decode(struct inf_state *s, const struct huff *h)
 
 static int stored(struct inf_state *s)
 {
-	unsigned int len, nlen;
+	int b0, b1, b2, b3;
+	unsigned int len, nlen, i;
 
 	s->bitbuf = 0;
 	s->bitcnt = 0;
-	if (s->in_pos + 4 > s->in_len)
+	b0 = next_byte(s); b1 = next_byte(s);
+	b2 = next_byte(s); b3 = next_byte(s);
+	if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0)
 		return -1;
-	len = (unsigned int)s->in[s->in_pos] | ((unsigned int)s->in[s->in_pos + 1] << 8);
-	nlen = (unsigned int)s->in[s->in_pos + 2] | ((unsigned int)s->in[s->in_pos + 3] << 8);
-	s->in_pos += 4;
+	len = (unsigned int)b0 | ((unsigned int)b1 << 8);
+	nlen = (unsigned int)b2 | ((unsigned int)b3 << 8);
 	if (len != (~nlen & 0xffffu))
 		return -2;
-	if (s->in_pos + len > s->in_len)
-		return -3;
-	if (s->out_pos + len > s->out_cap)
-		return -4;
-	memcpy(s->out + s->out_pos, s->in + s->in_pos, len);
-	s->in_pos += len;
-	s->out_pos += len;
+	for (i = 0; i < len; i++) {
+		int b = next_byte(s);
+		if (b < 0)
+			return -3;
+		if (put_byte(s, (unsigned char)b) != 0)
+			return -4;
+	}
 	return 0;
 }
 
@@ -147,9 +222,8 @@ static int codes(struct inf_state *s, const struct huff *lencode, const struct h
 		if (symbol < 0)
 			return -1;
 		if (symbol < 256) {
-			if (s->out_pos >= s->out_cap)
+			if (put_byte(s, (unsigned char)symbol) != 0)
 				return -2;
-			s->out[s->out_pos++] = (unsigned char)symbol;
 		} else if (symbol == 256) {
 			return 0;
 		} else {
@@ -171,13 +245,24 @@ static int codes(struct inf_state *s, const struct huff *lencode, const struct h
 			if (extra < 0)
 				return -6;
 			dist = dists[symbol] + extra;
-			if ((size_t)dist > s->out_pos)
-				return -7;
-			if (s->out_pos + (size_t)len > s->out_cap)
-				return -8;
-			for (i = 0; i < (size_t)len; i++) {
-				s->out[s->out_pos] = s->out[s->out_pos - (size_t)dist];
-				s->out_pos++;
+
+			if (s->write_cb) {
+				if ((size_t)dist > s->total_out || (size_t)dist > WIN_SIZE)
+					return -7;
+				for (i = 0; i < (size_t)len; i++) {
+					unsigned char c = s->win[(s->win_pos - (size_t)dist) & WIN_MASK];
+					if (put_byte(s, c) != 0)
+						return -8;
+				}
+			} else {
+				if ((size_t)dist > s->out_pos)
+					return -7;
+				if (s->out_pos + (size_t)len > s->out_cap)
+					return -8;
+				for (i = 0; i < (size_t)len; i++) {
+					s->out[s->out_pos] = s->out[s->out_pos - (size_t)dist];
+					s->out_pos++;
+				}
 			}
 		}
 	}
@@ -281,39 +366,72 @@ static int dynamic(struct inf_state *s)
 	return codes(s, &lencode, &distcode);
 }
 
-int nug_inflate(const unsigned char *src, size_t src_len,
-		unsigned char *dst, size_t dst_cap, size_t *out_len)
+static int run_blocks(struct inf_state *s)
 {
-	struct inf_state s;
 	int last, type, err = 0;
 
-	s.in = src;
-	s.in_len = src_len;
-	s.in_pos = 0;
-	s.out = dst;
-	s.out_cap = dst_cap;
-	s.out_pos = 0;
-	s.bitbuf = 0;
-	s.bitcnt = 0;
-
 	do {
-		last = bits(&s, 1);
-		type = bits(&s, 2);
+		last = bits(s, 1);
+		type = bits(s, 2);
 		if (last < 0 || type < 0)
 			return -1;
 		if (type == 0)
-			err = stored(&s);
+			err = stored(s);
 		else if (type == 1)
-			err = fixed(&s);
+			err = fixed(s);
 		else if (type == 2)
-			err = dynamic(&s);
+			err = dynamic(s);
 		else
 			err = -99;
 		if (err != 0)
 			return err;
 	} while (!last);
 
+	return 0;
+}
+
+int nug_inflate(const unsigned char *src, size_t src_len,
+		unsigned char *dst, size_t dst_cap, size_t *out_len)
+{
+	struct inf_state s;
+	int err;
+
+	memset(&s, 0, sizeof(s));
+	s.in = src;
+	s.in_len = src_len;
+	s.out = dst;
+	s.out_cap = dst_cap;
+
+	err = run_blocks(&s);
+	if (err != 0)
+		return err;
 	if (out_len)
 		*out_len = s.out_pos;
 	return 0;
+}
+
+int nug_inflate_stream(inf_read_fn read_cb, inf_write_fn write_cb, void *ctx)
+{
+	struct inf_state s;
+	int err;
+
+	memset(&s, 0, sizeof(s));
+	s.read_cb = read_cb;
+	s.write_cb = write_cb;
+	s.ctx = ctx;
+	s.in_buf = (unsigned char *)malloc(IN_CHUNK);
+	s.win = (unsigned char *)malloc(WIN_SIZE);
+	if (!s.in_buf || !s.win) {
+		free(s.in_buf);
+		free(s.win);
+		return -100;
+	}
+
+	err = run_blocks(&s);
+	if (err == 0)
+		err = flush_window(&s);
+
+	free(s.in_buf);
+	free(s.win);
+	return err;
 }

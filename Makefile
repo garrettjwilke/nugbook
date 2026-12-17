@@ -2,7 +2,7 @@ NUGGET_DIR  ?= ../nugget-linux
 SAMPLE_EPUB ?= ../testbooks/project_hail_mary.epub
 SRC_VOL     := $(shell [ -d "$(NUGGET_DIR)/src/linux" ] && echo "$(abspath $(NUGGET_DIR))/src" || echo macplus-src)
 
-CORE_SRCS := src/bookio.c src/inflate.c src/zipread.c src/epub.c src/layout.c
+CORE_SRCS := src/bookio.c src/inflate.c src/zipread.c src/epub.c src/layout.c src/epubtrim.c
 APP_SRCS  := src/nugbook.c $(CORE_SRCS)
 
 .PHONY: all app radius test trim clean
@@ -11,7 +11,7 @@ all: app
 
 app: NugBook
 
-NugBook: $(APP_SRCS) src/bookio.h src/inflate.h src/zipread.h src/epub.h src/layout.h
+NugBook: $(APP_SRCS) src/bookio.h src/inflate.h src/zipread.h src/epub.h src/layout.h src/epubtrim.h
 	docker run --rm -v macplus-xtools:/home/build/x-tools -v macplus-work:/home/build/work \
 	  -v "$(abspath $(NUGGET_DIR))/userland":/userland:ro \
 	  -v "$(SRC_VOL)":/src:ro \

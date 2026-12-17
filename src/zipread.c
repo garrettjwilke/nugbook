@@ -208,3 +208,83 @@ int zip_extract(const struct zip_file *z, int idx,
 
 	return -9; /* unsupported compression method */
 }
+
+struct zip_stream_ctx {
+	const struct book_io *io;
+	uint32_t off;
+	uint32_t rem;
+	zip_write_fn write_cb;
+	void *user_ctx;
+};
+
+static long zs_read_cb(unsigned char *buf, size_t max_len, void *ctx)
+{
+	struct zip_stream_ctx *sc = (struct zip_stream_ctx *)ctx;
+	size_t want;
+	long got;
+
+	if (sc->rem == 0)
+		return 0;
+	want = max_len < sc->rem ? max_len : sc->rem;
+	got = bookio_read(sc->io, sc->off, buf, want);
+	if (got > 0) {
+		sc->off += (uint32_t)got;
+		sc->rem -= (uint32_t)got;
+	}
+	return got;
+}
+
+static int zs_write_cb(const unsigned char *buf, size_t len, void *ctx)
+{
+	struct zip_stream_ctx *sc = (struct zip_stream_ctx *)ctx;
+	return sc->write_cb(buf, len, sc->user_ctx);
+}
+
+int zip_extract_stream(const struct zip_file *z, int idx, zip_write_fn write_cb, void *ctx)
+{
+	const struct zip_entry *e;
+	unsigned char lhdr[30];
+	uint16_t nlen, elen;
+	uint32_t data_off;
+
+	if (!z || !z->io || !write_cb || idx < 0 || idx >= z->count)
+		return -1;
+	e = &z->entries[idx];
+	if (bookio_read(z->io, e->local_off, lhdr, 30) != 30)
+		return -3;
+	if (lhdr[0] != 0x50 || lhdr[1] != 0x4b || lhdr[2] != 0x03 || lhdr[3] != 0x04)
+		return -4;
+
+	nlen = rd16(lhdr + 26);
+	elen = rd16(lhdr + 28);
+	data_off = e->local_off + 30u + nlen + elen;
+
+	if (e->method == 0) {
+		unsigned char buf[4096];
+		uint32_t off = data_off;
+		uint32_t rem = e->uncomp_size;
+		while (rem > 0) {
+			size_t want = rem < sizeof(buf) ? rem : sizeof(buf);
+			long got = bookio_read(z->io, off, buf, want);
+			if (got <= 0)
+				return -5;
+			if (write_cb(buf, (size_t)got, ctx) != 0)
+				return -10;
+			off += (uint32_t)got;
+			rem -= (uint32_t)got;
+		}
+		return 0;
+	}
+
+	if (e->method == 8) {
+		struct zip_stream_ctx sc;
+		sc.io = z->io;
+		sc.off = data_off;
+		sc.rem = e->comp_size;
+		sc.write_cb = write_cb;
+		sc.user_ctx = ctx;
+		return nug_inflate_stream(zs_read_cb, zs_write_cb, &sc);
+	}
+
+	return -9;
+}

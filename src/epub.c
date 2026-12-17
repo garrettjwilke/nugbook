@@ -416,8 +416,9 @@ static void parse_ncx(struct epub_book *b, const char *ncx_path)
 			join_path(full, sizeof(full), base_dir, src);
 			for (i = 0; i < b->nchapters; i++) {
 				if (strcmp(b->chapters[i].path, full) == 0 &&
-				    b->chapters[i].label[0] == '\0') {
+				    !b->chapters[i].in_toc) {
 					copy_str(b->chapters[i].label, EPUB_LABEL_LEN, label, strlen(label));
+					b->chapters[i].in_toc = 1;
 					break;
 				}
 			}
@@ -556,6 +557,8 @@ int epub_open(struct epub_book *b, const struct book_io *io)
 							copy_str(ci->path, sizeof(ci->path), mf[i].href, strlen(mf[i].href));
 							ci->label[0] = '\0';
 							ci->uncomp_size = b->zip.entries[zidx].uncomp_size;
+							ci->in_toc = 0;
+							ci->disp_num = 0;
 							b->total_uncomp += ci->uncomp_size;
 						}
 						break;
@@ -587,27 +590,41 @@ int epub_open(struct epub_book *b, const struct book_io *io)
 	if (ncx_path[0])
 		parse_ncx(b, ncx_path);
 
-	/* Fallback labels for any chapter without NCX entry */
+	/* Count real TOC entries; if none matched, treat every spine item as a TOC entry */
 	{
-		int i;
-		for (i = 0; i < b->nchapters; i++) {
-			if (!b->chapters[i].label[0]) {
-				char num[16];
-				int v = i + 1, k = 0;
-				char rev[12];
-				memcpy(b->chapters[i].label, "Section ", 8);
-				while (v > 0 && k < 10) {
-					rev[k++] = (char)('0' + (v % 10));
-					v /= 10;
-				}
+		int i, ntoc = 0;
+		for (i = 0; i < b->nchapters; i++)
+			if (b->chapters[i].in_toc) ntoc++;
+
+		if (ntoc == 0) {
+			for (i = 0; i < b->nchapters; i++) {
+				char num[16], rev[12];
+				int v = i + 1, k = 0, j;
+				b->chapters[i].in_toc = 1;
+				memcpy(b->chapters[i].label, "Part ", 5);
+				while (v > 0 && k < 10) { rev[k++] = (char)('0' + (v % 10)); v /= 10; }
+				for (j = 0; j < k; j++) num[j] = rev[k - 1 - j];
 				num[k] = '\0';
-				{
-					int j;
-					for (j = 0; j < k; j++)
-						num[j] = rev[k - 1 - j];
-				}
-				memcpy(b->chapters[i].label + 8, num, (size_t)k + 1);
+				memcpy(b->chapters[i].label + 5, num, (size_t)k + 1);
 			}
+		} else {
+			/* Continuation chunks (in_toc == 0) inherit the preceding real chapter's label */
+			const char *prev_label = b->title[0] ? b->title : "Start";
+			for (i = 0; i < b->nchapters; i++) {
+				if (b->chapters[i].in_toc && b->chapters[i].label[0]) {
+					prev_label = b->chapters[i].label;
+				} else if (!b->chapters[i].in_toc) {
+					copy_str(b->chapters[i].label, EPUB_LABEL_LEN, prev_label, strlen(prev_label));
+				}
+			}
+		}
+
+		/* Assign 1-based display chapter numbers */
+		b->ntoc = 0;
+		for (i = 0; i < b->nchapters; i++) {
+			if (b->chapters[i].in_toc)
+				b->ntoc++;
+			b->chapters[i].disp_num = (uint16_t)(b->ntoc ? b->ntoc : 1);
 		}
 	}
 

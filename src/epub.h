@@ -25,6 +25,8 @@ struct epub_toc_item {
 	char path[ZIP_MAX_NAME];
 	char label[EPUB_LABEL_LEN];
 	uint32_t uncomp_size;
+	uint8_t in_toc;    /* 1 = real TOC chapter, 0 = internal continuation chunk */
+	uint16_t disp_num; /* 1-based real chapter number for status bar */
 };
 
 struct epub_book {
@@ -33,6 +35,7 @@ struct epub_book {
 	char author[EPUB_AUTHOR_LEN];
 	struct epub_toc_item *chapters;
 	int nchapters;
+	int ntoc;          /* count of real in_toc chapters */
 	uint32_t total_uncomp;
 };
 

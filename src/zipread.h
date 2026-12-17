@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZIP_MAX_ENTRIES 256
+#define ZIP_MAX_ENTRIES 512
 #define ZIP_MAX_NAME    96
 
 struct zip_entry {
@@ -32,5 +32,9 @@ int zip_find(const struct zip_file *z, const char *path);
 /* Extract entry idx into out_buf (size out_cap). Returns 0 on success, negative on error. */
 int zip_extract(const struct zip_file *z, int idx,
 		unsigned char *out_buf, size_t out_cap, size_t *out_len);
+
+/* Stream-extract entry idx via callback (uses only ~36 KB RAM even for huge entries). */
+typedef int (*zip_write_fn)(const unsigned char *buf, size_t len, void *ctx);
+int zip_extract_stream(const struct zip_file *z, int idx, zip_write_fn write_cb, void *ctx);
 
 #endif
