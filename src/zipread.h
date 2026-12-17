@@ -1,0 +1,36 @@
+#ifndef NUGBOOK_ZIPREAD_H
+#define NUGBOOK_ZIPREAD_H
+
+#include "bookio.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#define ZIP_MAX_ENTRIES 256
+#define ZIP_MAX_NAME    96
+
+struct zip_entry {
+	char name[ZIP_MAX_NAME];
+	uint16_t method;
+	uint32_t comp_size;
+	uint32_t uncomp_size;
+	uint32_t local_off;
+};
+
+struct zip_file {
+	const struct book_io *io;
+	struct zip_entry *entries;
+	int count;
+};
+
+void zip_init(struct zip_file *z);
+int zip_open(struct zip_file *z, const struct book_io *io);
+void zip_close(struct zip_file *z);
+
+/* Find entry by exact path (case-sensitive, then case-insensitive fallback). Returns -1 if not found. */
+int zip_find(const struct zip_file *z, const char *path);
+
+/* Extract entry idx into out_buf (size out_cap). Returns 0 on success, negative on error. */
+int zip_extract(const struct zip_file *z, int idx,
+		unsigned char *out_buf, size_t out_cap, size_t *out_len);
+
+#endif
