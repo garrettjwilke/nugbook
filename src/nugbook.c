@@ -13,12 +13,16 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <linux/kd.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define MACPLUSFB_PAGE _IOW('F', 0x90, int)
@@ -57,6 +61,7 @@ static int cur_font = 1; /* Medium 6x13 default */
 static int dark_mode = 0;
 static int pref_fullscreen = 0;
 static int in_fullscreen = 0;
+static int standalone = 0;
 static int fbfd = -1;
 static unsigned short *fs_fb = NULL;
 
@@ -314,6 +319,11 @@ static int home_mounted(void)
 
 	return stat("/", &sr) == 0 && stat("/root", &sh) == 0 &&
 	       sr.st_dev != sh.st_dev && access("/root", W_OK) == 0;
+}
+
+static int use_linux_cfg(void)
+{
+	return home_mounted() || (standalone && access("/root", W_OK) == 0);
 }
 
 static int calc_book_pct(void)
@@ -595,7 +605,7 @@ static void write_cfg_file(const char *path, const char *data, size_t len)
 
 static void prefs_load(void)
 {
-	if (home_mounted()) {
+	if (use_linux_cfg()) {
 		if (access(CFG_PREFS, F_OK) == 0 || access(CFG_LIBRARY, F_OK) == 0 ||
 		    access(CFG_NOTES, F_OK) == 0) {
 			load_cfg_file(CFG_PREFS);
@@ -608,6 +618,8 @@ static void prefs_load(void)
 			return;
 		}
 	}
+	if (standalone)
+		return;
 	if (nug_disk("c\t" PREFS_HFS "\t" PREFS_TMP, NULL, NULL) == 0) {
 		load_cfg_file(PREFS_TMP);
 		unlink(PREFS_TMP);
@@ -619,11 +631,14 @@ static void prefs_save(void)
 	char *buf, *p;
 	char num[16];
 	int i;
-	int use_home = home_mounted();
+	int use_home = use_linux_cfg();
 
 	if (book_loaded)
 		bmark_record(book_loc, book.title, cur_ch,
 			     layout_offset_for_line(&lay, top_line), calc_book_pct());
+
+	if (!use_home && standalone)
+		return;
 
 	buf = (char *)malloc(8192);
 	if (!buf)
@@ -766,6 +781,8 @@ static int open_book_io(const char *loc, uint32_t known_size)
 {
 	if (loc[0] == '/')
 		return bookio_open_file(&bio, loc);
+	if (standalone)
+		return -1;
 
 	{
 		char req[200];
@@ -840,7 +857,7 @@ static void lib_refresh(void)
 			struct stat st;
 			if (stat(l, &st) == 0 && S_ISREG(st.st_mode))
 				lib_add(l, (uint32_t)st.st_size, strncmp(l, "/tmp/", 5) == 0 ? 'r' : 'h');
-		} else {
+		} else if (!standalone) {
 			lib_add(l, 0, 'p');
 		}
 	}
@@ -861,7 +878,7 @@ static int lib_visible_rows(void)
 
 static void update_pointer_areas(void)
 {
-	if (win < 0)
+	if (standalone || win < 0)
 		return;
 	if (view_mode == VIEW_READ && book_loaded) {
 		short a[5];
@@ -914,7 +931,7 @@ static void update_title(void)
 {
 	char t[100];
 
-	if (win >= 0 && book_loaded && book.title[0]) {
+	if (!standalone && win >= 0 && book_loaded && book.title[0]) {
 		t[0] = '\0';
 		scat(scat(t, "NugBook: "), book.title);
 		nug_title(win, t);
@@ -926,6 +943,9 @@ static void update_menus(void)
 	int reading = (view_mode == VIEW_READ && book_loaded);
 	int sel = has_selection();
 	int i;
+
+	if (standalone)
+		return;
 
 	nug_item_enable(M_LIBRARY, reading);
 	nug_item_enable(M_REMOVE_LIB, view_mode == VIEW_LIBRARY && lib_sel >= 0 && lib_sel < nlib);
@@ -961,6 +981,10 @@ static void clear_selection(void)
 }
 
 static void draw_fullscreen_page(const char *flash_msg);
+static void fs_busy_banner(const char *msg);
+enum { SA_LIBRARY, SA_READ, SA_OPEN, SA_TOC, SA_NOTES, SA_INFO, SA_CONVERT };
+static int sa_view = SA_LIBRARY;
+static int sa_need_convert = 0;
 
 static int bwin_w = 260;
 
@@ -982,10 +1006,13 @@ static void busy_show(const char *what, const char *name)
 			msg[cur + nl] = '\0';
 		}
 		scat(msg, "...");
-		draw_fullscreen_page(msg);
+		if (view_mode == VIEW_READ && book_loaded && (!standalone || sa_view == SA_READ))
+			draw_fullscreen_page(msg);
+		else
+			fs_busy_banner(msg);
 		return;
 	}
-	if (bwin >= 0)
+	if (standalone || bwin >= 0)
 		return;
 	msg[0] = '\0';
 	scat(msg, what);
@@ -1019,7 +1046,14 @@ static void busy_update(const char *msg)
 	struct nug_event ev;
 	int bw = bwin_w;
 
-	if (bwin < 0)
+	if (in_fullscreen) {
+		if (view_mode == VIEW_READ && book_loaded && (!standalone || sa_view == SA_READ))
+			draw_fullscreen_page(msg);
+		else
+			fs_busy_banner(msg);
+		return;
+	}
+	if (standalone || bwin < 0)
 		return;
 	nug_fill(bwin, 0, 0, bw, 44, NUG_WHITE);
 	nug_text(bwin, (bw - nug_text_w(NUG_SYSTEM, msg, (int)strlen(msg))) / 2,
@@ -1156,6 +1190,10 @@ static int open_book(const char *loc, uint32_t known_size)
 		}
 		if (!save_name[0]) strcpy(save_name, "book");
 		scat(save_name, "_opt.epub");
+		if (standalone) {
+			sa_need_convert = 1;
+			return 0;
+		}
 		open_dlg(5); /* DLG_CONVERT */
 		return 0;
 	}
@@ -1178,6 +1216,13 @@ static int open_book(const char *loc, uint32_t known_size)
 		load_chapter_at(0, 0);
 
 	busy_end();
+
+	if (standalone) {
+		bmark_record(book_loc, book.title, cur_ch,
+			     layout_offset_for_line(&lay, top_line), calc_book_pct());
+		prefs_save();
+		return 0;
+	}
 
 	if (pref_fullscreen) {
 		update_menus();
@@ -1323,7 +1368,8 @@ static void do_add_bookmark(void)
 		strncpy(snip, book.chapters[cur_ch].label, sizeof(snip) - 1);
 	note_add(book_loc, cur_ch, off, off, snip);
 	prefs_save();
-	nug_beep();
+	if (!standalone)
+		nug_beep();
 }
 
 static void do_highlight_selection(void)
@@ -1798,7 +1844,7 @@ static void fs_cur_hide(void)
 
 static void fs_cur_show(void)
 {
-	int is_ibeam = (fs_my < FS_H - 16);
+	int is_ibeam = (view_mode == VIEW_READ && (!standalone || sa_view == SA_READ) && fs_my < FS_H - 16);
 	const unsigned short *bits = is_ibeam ? cur_ibeam_bits : cur_arrow_bits;
 	const unsigned short *mask = is_ibeam ? cur_ibeam_mask : cur_arrow_mask;
 	int hx = is_ibeam ? 4 : 0;
@@ -1881,6 +1927,85 @@ static int fs_xy_to_offset(int x, int y, uint32_t *off_out)
 	if (col > (int)wl->len) col = (int)wl->len;
 	*off_out = wl->off + (uint32_t)col;
 	return 1;
+}
+
+static void fs_xor_cell(int px, int py, int fw, int fh)
+{
+	unsigned int cell_mask = ((1u << fw) - 1u) << (8 - fw);
+	int word_idx = px >> 4;
+	int bit_off = px & 15;
+	unsigned long mask = (unsigned long)cell_mask << (24 - bit_off);
+	unsigned short m0 = (unsigned short)(mask >> 16);
+	unsigned short m1 = (unsigned short)(mask & 0xffffu);
+	int r;
+
+	if (!fs_fb)
+		return;
+	for (r = 0; r < fh; r++) {
+		int y = py + r;
+		if (y < 0 || y >= FS_H - 16)
+			break;
+		if (word_idx >= 0 && word_idx < FS_STRIDE_W)
+			fs_fb[y * FS_STRIDE_W + word_idx] ^= m0;
+		if (bit_off > 8 && word_idx + 1 < FS_STRIDE_W)
+			fs_fb[y * FS_STRIDE_W + word_idx + 1] ^= m1;
+	}
+}
+
+/* Incrementally update fullscreen selection by XORing only changed character cells */
+static void fs_apply_selection(int new_active, uint32_t new_a, uint32_t new_b)
+{
+	int old_active = sel_active;
+	uint32_t old_a = sel_a, old_b = sel_b;
+	int fw = fonts[cur_font].w;
+	int fh = fonts[cur_font].h;
+	int step_y = fh + LINE_GAP;
+	int mx = (FS_W - cols * fw) / 2;
+	int my = 8;
+	int foot_y = FS_H - 16;
+	int r, i;
+
+	if (mx < 8) mx = 8;
+	if (!new_active || new_a >= new_b) {
+		new_active = 0;
+		new_a = new_b = 0;
+	}
+	if (!old_active || old_a >= old_b) {
+		old_active = 0;
+		old_a = old_b = 0;
+	}
+	sel_active = new_active;
+	sel_a = new_a;
+	sel_b = new_b;
+
+	if (old_active == new_active && old_a == new_a && old_b == new_b)
+		return;
+
+	fs_cur_hide();
+	for (r = 0; r < rows; r++) {
+		int li = top_line + r;
+		int py = my + r * step_y;
+		const struct wrap_line *wl;
+		int scol;
+
+		if (li >= lay.nlines || py + fh >= foot_y)
+			break;
+		wl = &lay.lines[li];
+		if (wl->flags & (LINE_BLANK | LINE_HR))
+			continue;
+		scol = line_start_col(wl);
+		for (i = 0; i < (int)wl->len; i++) {
+			uint32_t idx = wl->off + (uint32_t)i;
+			int was = (old_active && idx >= old_a && idx < old_b);
+			int now = (new_active && idx >= new_a && idx < new_b);
+			if (was != now) {
+				int px = mx + (scol + i) * fw;
+				if (px + fw <= FS_W - 4)
+					fs_xor_cell(px, py, fw, fh);
+			}
+		}
+	}
+	fs_cur_show();
 }
 
 static void draw_fs_str(unsigned short *fb, int x, int y, const char *s, int max_chars)
@@ -1997,7 +2122,7 @@ static void draw_fullscreen_page(const char *flash_msg)
 		fmt_uint(num, (unsigned long)npages); scat(right, num);
 		scat(right, " (");
 		fmt_uint(num, (unsigned long)pct); scat(right, num);
-		scat(right, "%) [Window]");
+		scat(right, standalone ? "%) [Quit]" : "%) [Window]");
 
 		rlen = (int)strlen(right);
 		rx = FS_W - 4 - rlen * 6;
@@ -2145,20 +2270,12 @@ static int run_fullscreen_reading(void)
 				if (sel_dragging && fs_my < FS_H - 16) {
 					uint32_t off = 0;
 					if (fs_xy_to_offset(fs_mx, fs_my, &off)) {
-						if (off < sel_anchor) {
-							sel_a = off;
-							sel_b = sel_anchor;
-						} else {
-							sel_a = sel_anchor;
-							sel_b = off;
-						}
-						draw_fullscreen_page(NULL);
-					} else {
-						fs_cur_show();
+						uint32_t na = off < sel_anchor ? off : sel_anchor;
+						uint32_t nb = off < sel_anchor ? sel_anchor : off;
+						fs_apply_selection(na < nb, na, nb);
 					}
-				} else {
-					fs_cur_show();
 				}
+				fs_cur_show();
 			}
 
 			if ((mdown && !prev_down) || mpress > 0) {
@@ -2182,24 +2299,29 @@ static int run_fullscreen_reading(void)
 					last_cy = fs_my;
 					if (fs_xy_to_offset(fs_mx, fs_my, &off)) {
 						if (dbl) {
-							select_word_at(off);
+							uint32_t wa = off, wb = off;
+							if (chap.text && chap.len > 0) {
+								if (wa >= chap.len) wa = chap.len - 1;
+								if (is_word_char(chap.text[wa])) {
+									while (wa > 0 && is_word_char(chap.text[wa - 1])) wa--;
+									wb = wa;
+									while (wb < chap.len && is_word_char(chap.text[wb])) wb++;
+								}
+							}
+							fs_apply_selection(wa < wb, wa, wb);
 							sel_dragging = 0;
 						} else {
 							sel_anchor = off;
-							sel_a = sel_b = off;
-							sel_active = 1;
+							fs_apply_selection(0, 0, 0);
 							sel_dragging = 1;
 						}
-						draw_fullscreen_page(NULL);
 					}
 				}
 			} else if (!mdown && prev_down) {
 				if (sel_dragging) {
 					sel_dragging = 0;
-					if (sel_a == sel_b) {
-						sel_active = 0;
-						draw_fullscreen_page(NULL);
-					}
+					if (sel_a == sel_b)
+						fs_apply_selection(0, 0, 0);
 				}
 			}
 			prev_down = mdown;
@@ -3452,12 +3574,1272 @@ static void setup_menus(void)
 	);
 }
 
+/* ---- Standalone Fullscreen Mode (no nugdesk, Linux paths only) ---- */
+
+static volatile sig_atomic_t sa_sig_quit = 0;
+static int sa_prev_view = SA_LIBRARY;
+static char sa_open_dir[160];
+static char sa_conv_dst[160];
+
+static void sa_on_sig(int sig)
+{
+	(void)sig;
+	sa_sig_quit = 1;
+}
+
+static void fs_fill_rect(int x0, int y0, int x1, int y1, int black)
+{
+	int y, x;
+
+	if (!fs_fb)
+		return;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > FS_W) x1 = FS_W;
+	if (y1 > FS_H) y1 = FS_H;
+	for (y = y0; y < y1; y++) {
+		unsigned short *row = fs_fb + y * FS_STRIDE_W;
+		for (x = x0; x < x1; x++) {
+			unsigned short m = (unsigned short)(0x8000u >> (x & 15));
+			if (black)
+				row[x >> 4] |= m;
+			else
+				row[x >> 4] &= (unsigned short)~m;
+		}
+	}
+}
+
+static void fs_invert_rect(int x0, int y0, int x1, int y1)
+{
+	int y, x;
+
+	if (!fs_fb)
+		return;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > FS_W) x1 = FS_W;
+	if (y1 > FS_H) y1 = FS_H;
+	for (y = y0; y < y1; y++) {
+		unsigned short *row = fs_fb + y * FS_STRIDE_W;
+		for (x = x0; x < x1; x++)
+			row[x >> 4] ^= (unsigned short)(0x8000u >> (x & 15));
+	}
+}
+
+static void fs_frame_rect(int x0, int y0, int x1, int y1)
+{
+	fs_fill_rect(x0, y0, x1, y0 + 1, 1);
+	fs_fill_rect(x0, y1 - 1, x1, y1, 1);
+	fs_fill_rect(x0, y0, x0 + 1, y1, 1);
+	fs_fill_rect(x1 - 1, y0, x1, y1, 1);
+}
+
+static void fs_draw_str_f(int x, int y, const char *s, int max_chars, int bold)
+{
+	int i;
+
+	if (!fs_fb || !s)
+		return;
+	for (i = 0; s[i] && i < max_chars; i++) {
+		int px = x + i * 6;
+		if (px + 6 > FS_W)
+			break;
+		draw_glyph_into(fs_fb, FS_STRIDE_W, px, y, (unsigned char)s[i],
+				bold ? STY_BOLD : 0, 1, 0, 0);
+	}
+}
+
+static void fs_draw_btn(int x0, int y0, int x1, int y1, const char *label, int def)
+{
+	int len = (int)strlen(label);
+	int tw = len * 6;
+	int tx = x0 + (x1 - x0 - tw) / 2;
+	int ty = y0 + (y1 - y0 - 13) / 2;
+
+	fs_fill_rect(x0, y0, x1, y1, 0);
+	fs_frame_rect(x0, y0, x1, y1);
+	if (def)
+		fs_frame_rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2);
+	if (tx < x0 + 2) tx = x0 + 2;
+	fs_draw_str_f(tx, ty, label, (x1 - x0 - 4) / 6, def);
+}
+
+static void fs_busy_banner(const char *msg)
+{
+	int bw = 360, bh = 44;
+	int x0 = (FS_W - bw) / 2;
+	int y0 = (FS_H - bh) / 2;
+	int len, tx;
+
+	if (!fs_fb)
+		return;
+	fs_cur_hide();
+	fs_fill_rect(x0 - 2, y0 - 2, x0 + bw + 2, y0 + bh + 2, 0);
+	fs_frame_rect(x0 - 2, y0 - 2, x0 + bw + 2, y0 + bh + 2);
+	fs_frame_rect(x0, y0, x0 + bw, y0 + bh);
+	len = (int)strlen(msg);
+	if (len > (bw - 16) / 6) len = (bw - 16) / 6;
+	tx = x0 + (bw - len * 6) / 2;
+	fs_draw_str_f(tx, y0 + (bh - 13) / 2, msg, len, 1);
+	if (dark_mode)
+		fs_invert_rect(x0 - 2, y0 - 2, x0 + bw + 2, y0 + bh + 2);
+	fs_cur_show();
+}
+
+static void fs_apply_dark_and_cursor(void)
+{
+	if (dark_mode) {
+		int i, total_w = FS_STRIDE_W * FS_H;
+		for (i = 0; i < total_w; i++)
+			fs_fb[i] ^= 0xffffu;
+	}
+	fs_cur_show();
+}
+
+#define SA_HDR_H   26
+#define SA_FOOT_Y  (FS_H - 16)
+#define SA_ROW_H   16
+#define SA_VIS     18 /* (326 - 28) / 16 = 18 */
+
+static void sa_open_refresh(void)
+{
+	static char gbuf[512];
+	int fd, n, i;
+
+	ndentries = 0;
+	dsel = -1;
+	dtop = 0;
+
+	if (!dentries) {
+		dentries = (struct dentry *)malloc(sizeof(struct dentry) * MAX_DNAMES);
+		if (!dentries)
+			return;
+	}
+	if (!sa_open_dir[0])
+		strcpy(sa_open_dir, "/");
+
+	if (strcmp(sa_open_dir, "/") != 0)
+		dentry_add("..", 2, 0);
+
+	fd = open(sa_open_dir, O_RDONLY | O_DIRECTORY);
+	while (fd >= 0 && (n = (int)syscall(SYS_getdents64, fd, gbuf, sizeof(gbuf))) > 0) {
+		for (i = 0; i < n; ) {
+			unsigned short rl = *(unsigned short *)(gbuf + i + 16);
+			unsigned char dt = (unsigned char)gbuf[i + 18];
+			const char *nm = gbuf + i + 19;
+
+			if (nm[0] != '.') {
+				int isdir = (dt == 4);
+				char full[240];
+				struct stat st;
+
+				full[0] = '\0';
+				scat(full, sa_open_dir);
+				if (strcmp(sa_open_dir, "/") != 0)
+					scat(full, "/");
+				scat(full, nm);
+				if (stat(full, &st) == 0) {
+					if (S_ISDIR(st.st_mode)) isdir = 1;
+					dentry_add(nm, isdir ? 1 : 0, (uint32_t)st.st_size);
+				} else {
+					dentry_add(nm, isdir ? 1 : 0, 0);
+				}
+			}
+			i += rl;
+		}
+	}
+	if (fd >= 0)
+		close(fd);
+	if (ndentries > 0)
+		dsel = 0;
+}
+
+static void sa_init_open_dir(void)
+{
+	if (access("/root/Books", R_OK | X_OK) == 0)
+		strcpy(sa_open_dir, "/root/Books");
+	else if (access("/root/books", R_OK | X_OK) == 0)
+		strcpy(sa_open_dir, "/root/books");
+	else if (access("/root", R_OK | X_OK) == 0)
+		strcpy(sa_open_dir, "/root");
+	else if (!getcwd(sa_open_dir, sizeof(sa_open_dir)))
+		strcpy(sa_open_dir, "/");
+}
+
+static void sa_prepare_conv_dst(void)
+{
+	const char *slash = strrchr(conv_src_loc, '/');
+	size_t dlen = slash ? (size_t)(slash - conv_src_loc + 1) : 0;
+
+	sa_conv_dst[0] = '\0';
+	if (dlen > 0 && dlen + strlen(save_name) + 1 < sizeof(sa_conv_dst)) {
+		char dir[160];
+		memcpy(dir, conv_src_loc, dlen);
+		dir[dlen] = '\0';
+		if (access(dir, W_OK) == 0) {
+			scat(sa_conv_dst, dir);
+			scat(sa_conv_dst, save_name);
+			return;
+		}
+	}
+	if (access("/root", W_OK) == 0)
+		scat(scat(sa_conv_dst, "/root/"), save_name);
+	else
+		scat(scat(sa_conv_dst, "/tmp/"), save_name);
+}
+
+static void sa_draw_library(void)
+{
+	int i;
+
+	if (!fs_fb)
+		return;
+	fs_cur_shown = 0;
+	memset(fs_fb, 0, (size_t)FS_STRIDE_W * FS_H * 2u);
+
+	/* Header bar */
+	fs_draw_str_f(8, 6, "NugBook - Library", 20, 1);
+	fs_draw_btn(290, 3, 360, 22, "Open...", 0);
+	fs_draw_btn(366, 3, 436, 22, "Remove", 0);
+	fs_draw_btn(442, 3, 506, 22, "Quit", 0);
+	fs_fill_rect(0, SA_HDR_H - 1, FS_W, SA_HDR_H, 1);
+
+	if (nlib == 0) {
+		fs_draw_str_f(16, 120, "No books in your Library yet.", 60, 1);
+		fs_draw_str_f(16, 140, "Press O or click [Open...] to browse for .epub files.", 75, 0);
+	} else {
+		for (i = 0; i < SA_VIS; i++) {
+			int idx = lib_top + i;
+			int ry = SA_HDR_H + 2 + i * SA_ROW_H;
+			const struct bmark *bm;
+			char right[16], num[16];
+			int rlen;
+
+			if (idx >= nlib)
+				break;
+			right[0] = '\0';
+			bm = bmark_lookup(lib_items[idx].loc);
+			if (bm) {
+				fmt_uint(num, (unsigned long)bm->pct);
+				scat(scat(right, num), "%");
+			}
+			rlen = (int)strlen(right);
+			fs_draw_str_f(10, ry + 1, lib_items[idx].name,
+				      (FS_W - 28 - rlen * 6) / 6, 0);
+			if (rlen > 0)
+				fs_draw_str_f(FS_W - 10 - rlen * 6, ry + 1, right, rlen, 0);
+			if (idx == lib_sel)
+				fs_invert_rect(2, ry, FS_W - 2, ry + SA_ROW_H);
+		}
+	}
+
+	/* Footer */
+	fs_fill_rect(0, SA_FOOT_Y, FS_W, SA_FOOT_Y + 1, 1);
+	if (status_err[0]) {
+		fs_draw_str_f(6, SA_FOOT_Y + 2, status_err, 82, 1);
+	} else {
+		fs_draw_str_f(6, SA_FOOT_Y + 2,
+			      "Enter:Open  O:Browse  Del:Remove  D:Dark  Q:Quit", 82, 0);
+	}
+
+	fs_apply_dark_and_cursor();
+}
+
+static void sa_draw_open(void)
+{
+	int i;
+	const char *pdisp;
+
+	if (!fs_fb)
+		return;
+	fs_cur_shown = 0;
+	memset(fs_fb, 0, (size_t)FS_STRIDE_W * FS_H * 2u);
+
+	/* Header with Linux directory tabs */
+	fs_draw_btn(6, 3, 56, 22, "Home", strncmp(sa_open_dir, "/root", 5) == 0);
+	fs_draw_btn(62, 3, 112, 22, "/tmp", strncmp(sa_open_dir, "/tmp", 4) == 0);
+	fs_draw_btn(118, 3, 152, 22, "/", strcmp(sa_open_dir, "/") == 0);
+
+	pdisp = sa_open_dir;
+	if (strlen(pdisp) > 44)
+		pdisp = sa_open_dir + strlen(sa_open_dir) - 44;
+	fs_draw_str_f(160, 6, pdisp, 45, 0);
+	fs_draw_btn(442, 3, 506, 22, "Cancel", 0);
+	fs_fill_rect(0, SA_HDR_H - 1, FS_W, SA_HDR_H, 1);
+
+	if (ndentries == 0) {
+		fs_draw_str_f(16, 120, "(No .epub files or folders here)", 60, 0);
+	} else {
+		for (i = 0; i < SA_VIS; i++) {
+			int idx = dtop + i;
+			int ry = SA_HDR_H + 2 + i * SA_ROW_H;
+			char line[80], right[20], num[16];
+			int rlen;
+
+			if (idx >= ndentries)
+				break;
+			line[0] = '\0';
+			right[0] = '\0';
+			if (dentries[idx].kind == 2) {
+				scat(line, ".. (Up)");
+			} else if (dentries[idx].kind == 1) {
+				scat(scat(scat(line, "["), dentries[idx].name), "/]");
+			} else {
+				scat(line, dentries[idx].name);
+				if (dentries[idx].size > 0) {
+					unsigned long kb = (dentries[idx].size + 1023u) / 1024u;
+					fmt_uint(num, kb);
+					scat(scat(right, num), " KB");
+				}
+			}
+			rlen = (int)strlen(right);
+			fs_draw_str_f(10, ry + 1, line, (FS_W - 28 - rlen * 6) / 6,
+				      dentries[idx].kind != 0);
+			if (rlen > 0)
+				fs_draw_str_f(FS_W - 10 - rlen * 6, ry + 1, right, rlen, 0);
+			if (idx == dsel)
+				fs_invert_rect(2, ry, FS_W - 2, ry + SA_ROW_H);
+		}
+	}
+
+	fs_fill_rect(0, SA_FOOT_Y, FS_W, SA_FOOT_Y + 1, 1);
+	fs_draw_str_f(6, SA_FOOT_Y + 2,
+		      "Up/Dn:Select  Enter:Open  Bksp:Up  Tab:Home/tmp  Esc:Cancel", 82, 0);
+
+	fs_apply_dark_and_cursor();
+}
+
+static void sa_draw_toc(void)
+{
+	int i;
+
+	if (!fs_fb)
+		return;
+	fs_cur_shown = 0;
+	memset(fs_fb, 0, (size_t)FS_STRIDE_W * FS_H * 2u);
+
+	fs_draw_str_f(8, 6, "Table of Contents", 30, 1);
+	fs_draw_btn(442, 3, 506, 22, "Back", 0);
+	fs_fill_rect(0, SA_HDR_H - 1, FS_W, SA_HDR_H, 1);
+
+	for (i = 0; i < SA_VIS; i++) {
+		int idx = dtop + i;
+		int ry = SA_HDR_H + 2 + i * SA_ROW_H;
+		int ch;
+		char line[84], num[16];
+
+		if (idx >= ntoc_map)
+			break;
+		ch = toc_map[idx];
+		line[0] = '\0';
+		fmt_uint(num, (unsigned long)book.chapters[ch].disp_num);
+		scat(scat(scat(line, num), ". "), book.chapters[ch].label);
+		fs_draw_str_f(10, ry + 1, line, 80, ch == cur_ch);
+		if (idx == dsel)
+			fs_invert_rect(2, ry, FS_W - 2, ry + SA_ROW_H);
+	}
+
+	fs_fill_rect(0, SA_FOOT_Y, FS_W, SA_FOOT_Y + 1, 1);
+	fs_draw_str_f(6, SA_FOOT_Y + 2, "Up/Dn:Select  Enter:Go to Chapter  Esc:Back", 82, 0);
+
+	fs_apply_dark_and_cursor();
+}
+
+static void sa_draw_notes(void)
+{
+	int i;
+
+	if (!fs_fb)
+		return;
+	fs_cur_shown = 0;
+	memset(fs_fb, 0, (size_t)FS_STRIDE_W * FS_H * 2u);
+
+	fs_draw_str_f(8, 6, "Bookmarks & Highlights", 32, 1);
+	fs_draw_btn(366, 3, 436, 22, "Delete", 0);
+	fs_draw_btn(442, 3, 506, 22, "Back", 0);
+	fs_fill_rect(0, SA_HDR_H - 1, FS_W, SA_HDR_H, 1);
+
+	if (nnote_map == 0) {
+		fs_draw_str_f(16, 120, "No bookmarks or highlights for this book yet.", 64, 0);
+		fs_draw_str_f(16, 140, "Press B to bookmark, or select text and press H to highlight.", 75, 0);
+	} else {
+		for (i = 0; i < SA_VIS; i++) {
+			int idx = dtop + i;
+			int ry = SA_HDR_H + 2 + i * SA_ROW_H;
+			const struct note_entry *ne;
+			char line[84], num[16];
+
+			if (idx >= nnote_map)
+				break;
+			ne = &notes[note_map[idx]];
+			line[0] = '\0';
+			scat(line, ne->end_off > ne->off ? "[H] Ch " : "[B] Ch ");
+			fmt_uint(num, (unsigned long)(ne->ch < book.nchapters ?
+						      book.chapters[ne->ch].disp_num : ne->ch + 1));
+			scat(scat(scat(line, num), ": "), ne->snippet);
+			fs_draw_str_f(10, ry + 1, line, 80, 0);
+			if (idx == dsel)
+				fs_invert_rect(2, ry, FS_W - 2, ry + SA_ROW_H);
+		}
+	}
+
+	fs_fill_rect(0, SA_FOOT_Y, FS_W, SA_FOOT_Y + 1, 1);
+	fs_draw_str_f(6, SA_FOOT_Y + 2, "Enter:Jump  Del:Delete  Esc:Back", 82, 0);
+
+	fs_apply_dark_and_cursor();
+}
+
+static void sa_draw_info(void)
+{
+	int x0 = 46, y0 = 64, x1 = FS_W - 46, y1 = FS_H - 64;
+	char buf[96], num[16];
+	int y = y0 + 18;
+
+	if (!fs_fb)
+		return;
+	fs_cur_shown = 0;
+	memset(fs_fb, 0, (size_t)FS_STRIDE_W * FS_H * 2u);
+
+	fs_frame_rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2);
+	fs_frame_rect(x0, y0, x1, y1);
+
+	fs_draw_str_f(x0 + 16, y, book.title[0] ? book.title : "(Untitled)", 64, 1);
+	y += 24;
+	buf[0] = '\0'; scat(scat(buf, "Author:   "), book.author[0] ? book.author : "(Unknown)");
+	fs_draw_str_f(x0 + 16, y, buf, 64, 0);
+	y += 20;
+	buf[0] = '\0'; scat(buf, "Chapters: ");
+	fmt_uint(num, (unsigned long)(book.ntoc ? book.ntoc : book.nchapters));
+	scat(buf, num);
+	fs_draw_str_f(x0 + 16, y, buf, 64, 0);
+	y += 20;
+	buf[0] = '\0'; scat(buf, "Text:     ");
+	fmt_uint(num, (unsigned long)((book.total_uncomp + 1023u) / 1024u));
+	scat(scat(buf, num), " KB");
+	fs_draw_str_f(x0 + 16, y, buf, 64, 0);
+	y += 20;
+	buf[0] = '\0'; scat(scat(buf, "File:     "), book_loc);
+	fs_draw_str_f(x0 + 16, y, buf, 64, 0);
+
+	fs_draw_btn(x1 - 84, y1 - 32, x1 - 14, y1 - 10, "Close", 1);
+
+	fs_apply_dark_and_cursor();
+}
+
+static void sa_draw_convert(void)
+{
+	int x0 = 36, y0 = 84, x1 = FS_W - 36, y1 = FS_H - 84;
+	char buf[96];
+
+	if (!fs_fb)
+		return;
+	fs_cur_shown = 0;
+	memset(fs_fb, 0, (size_t)FS_STRIDE_W * FS_H * 2u);
+
+	fs_frame_rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2);
+	fs_frame_rect(x0, y0, x1, y1);
+
+	fs_draw_str_f(x0 + 16, y0 + 16, "Optimize EPUB for NugBook?", 66, 1);
+	fs_draw_str_f(x0 + 16, y0 + 40,
+		      "This EPUB contains images, fonts, CSS, or large chapters.", 66, 0);
+	fs_draw_str_f(x0 + 16, y0 + 58,
+		      "NugBook can create a fast, trimmed copy:", 66, 0);
+	buf[0] = '\0';
+	scat(buf, sa_conv_dst);
+	fs_draw_str_f(x0 + 16, y0 + 80, buf, 66, 1);
+
+	fs_draw_btn(x1 - 180, y1 - 34, x1 - 104, y1 - 12, "Cancel", 0);
+	fs_draw_btn(x1 - 94, y1 - 34, x1 - 14, y1 - 12, "Optimize", 1);
+
+	fs_apply_dark_and_cursor();
+}
+
+static void sa_redraw(void)
+{
+	switch (sa_view) {
+	case SA_LIBRARY: sa_draw_library(); break;
+	case SA_READ:    draw_fullscreen_page(NULL); break;
+	case SA_OPEN:    sa_draw_open(); break;
+	case SA_TOC:     sa_draw_toc(); break;
+	case SA_NOTES:   sa_draw_notes(); break;
+	case SA_INFO:    sa_draw_info(); break;
+	case SA_CONVERT: sa_draw_convert(); break;
+	}
+}
+
+static void sa_open_book_path(const char *path, uint32_t sz)
+{
+	sa_need_convert = 0;
+	status_err[0] = '\0';
+	if (open_book(path, sz) != 0) {
+		sa_view = SA_LIBRARY;
+		lib_refresh();
+		sa_redraw();
+		return;
+	}
+	if (sa_need_convert) {
+		sa_prepare_conv_dst();
+		sa_view = SA_CONVERT;
+		sa_redraw();
+		return;
+	}
+	sa_view = SA_READ;
+	rewrap_keep_pos();
+	sa_redraw();
+}
+
+static void sa_do_convert(void)
+{
+	char saved_title[EPUB_TITLE_LEN];
+	int err;
+
+	strncpy(saved_title, book.title, sizeof(saved_title) - 1);
+	saved_title[sizeof(saved_title) - 1] = '\0';
+
+	busy_show("Converting ", saved_title);
+	err = epub_trim_to_file(&book, sa_conv_dst, trim_progress_cb, NULL);
+	busy_end();
+
+	epub_close(&book);
+	bookio_close(&bio);
+	sa_need_convert = 0;
+
+	if (err != 0) {
+		status_err[0] = '\0';
+		scat(scat(status_err, "Convert failed: "), epub_trim_strerror(err));
+		sa_view = SA_LIBRARY;
+		lib_refresh();
+		sa_redraw();
+		return;
+	}
+
+	bmark_record(sa_conv_dst, saved_title, 0, 0, 0);
+	prefs_save();
+	lib_refresh();
+	sa_open_book_path(sa_conv_dst, 0);
+}
+
+static void sa_open_activate(void)
+{
+	struct dentry e;
+
+	if (dsel < 0 || dsel >= ndentries)
+		return;
+	e = dentries[dsel];
+	if (e.kind == 2) {
+		char *sl = strrchr(sa_open_dir, '/');
+		if (!sl || sl == sa_open_dir)
+			strcpy(sa_open_dir, "/");
+		else
+			*sl = '\0';
+		sa_open_refresh();
+		sa_redraw();
+	} else if (e.kind == 1) {
+		size_t l = strlen(sa_open_dir);
+		if (l + strlen(e.name) + 2 < sizeof(sa_open_dir)) {
+			if (strcmp(sa_open_dir, "/") != 0)
+				scat(sa_open_dir, "/");
+			scat(sa_open_dir, e.name);
+		}
+		sa_open_refresh();
+		sa_redraw();
+	} else {
+		char full[240];
+		full[0] = '\0';
+		scat(full, sa_open_dir);
+		if (strcmp(sa_open_dir, "/") != 0)
+			scat(full, "/");
+		scat(full, e.name);
+		sa_open_book_path(full, e.size);
+	}
+}
+
+static int run_standalone(int argc, char **argv)
+{
+	struct fb_fix_screeninfo fix;
+	unsigned long alt = 0;
+	int used_alt = 0;
+	size_t mapped_len = 0;
+	int vt_fd = -1;
+	struct termios saved_term;
+	int have_term = 0;
+	int kfd = -1;
+	int mfd = -1;
+	int prev_down = 0;
+	int click_ticks = 999;
+	int last_cx = -100, last_cy = -100;
+	int quit = 0;
+
+	fbfd = open("/dev/fb0", O_RDWR);
+	if (fbfd < 0 || ioctl(fbfd, FBIOGET_FSCREENINFO, &fix) != 0) {
+		static const char err[] = "nugbook: cannot open /dev/fb0\n";
+		(void)write(2, err, sizeof(err) - 1);
+		if (fbfd >= 0) { close(fbfd); fbfd = -1; }
+		return 1;
+	}
+
+	if (ioctl(fbfd, MACPLUSFB_ALT, &alt) == 0 && alt) {
+		fs_fb = (unsigned short *)alt;
+		used_alt = 1;
+	} else {
+		void *m = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+		if (m == MAP_FAILED) {
+			static const char err[] = "nugbook: cannot map /dev/fb0\n";
+			(void)write(2, err, sizeof(err) - 1);
+			close(fbfd);
+			fbfd = -1;
+			return 1;
+		}
+		fs_fb = (unsigned short *)m;
+		mapped_len = fix.smem_len;
+	}
+
+	if (isatty(0) && tcgetattr(0, &saved_term) == 0) {
+		struct termios raw = saved_term;
+		have_term = 1;
+		cfmakeraw(&raw);
+		tcsetattr(0, TCSANOW, &raw);
+	}
+	vt_fd = open("/dev/tty0", O_RDWR);
+	if (vt_fd >= 0)
+		ioctl(vt_fd, KDSETMODE, KD_GRAPHICS);
+
+	{
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = sa_on_sig;
+		sigaction(SIGTERM, &sa, NULL);
+		sigaction(SIGINT, &sa, NULL);
+	}
+
+	bookio_init(&bio);
+	epub_init(&book);
+	epub_chapter_init(&chap);
+	layout_init(&lay);
+
+	in_fullscreen = 1;
+	prefs_load();
+	update_metrics();
+	lib_refresh();
+	sa_init_open_dir();
+
+	/* Open /dev/input/mice so the kernel enables mouse polling (mouse_open) */
+	mfd = open("/dev/input/mice", O_RDONLY | O_NONBLOCK);
+
+	/* Seed kernel mouse baseline */
+	{
+		int d1, d2, d3, d4;
+		nug_mouse(&d1, &d2, &d3, &d4);
+		prev_down = d3;
+	}
+
+	if (used_alt)
+		ioctl(fbfd, MACPLUSFB_PAGE, 1);
+
+	kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+	if (kfd >= 0)
+		ioctl(kfd, EVIOCGRAB, 1);
+
+	if (argc > 1 && argv[1][0]) {
+		char argpath[240];
+		if (argv[1][0] == '/') {
+			strncpy(argpath, argv[1], sizeof(argpath) - 1);
+			argpath[sizeof(argpath) - 1] = '\0';
+		} else {
+			char cwd[160];
+			argpath[0] = '\0';
+			if (getcwd(cwd, sizeof(cwd))) {
+				scat(argpath, cwd);
+				if (strcmp(cwd, "/") != 0)
+					scat(argpath, "/");
+			}
+			scat(argpath, argv[1]);
+		}
+		sa_open_book_path(argpath, 0);
+	} else {
+		sa_view = SA_LIBRARY;
+		sa_redraw();
+	}
+
+	while (!quit && !sa_sig_quit) {
+		struct pollfd pfds[2];
+		int nfds = 0, ki = -1, mi = -1;
+		int dx = 0, dy = 0, mdown = 0, mpress = 0;
+
+		if (kfd >= 0) {
+			ki = nfds;
+			pfds[nfds].fd = kfd;
+			pfds[nfds].events = POLLIN;
+			nfds++;
+		}
+		if (mfd >= 0) {
+			mi = nfds;
+			pfds[nfds].fd = mfd;
+			pfds[nfds].events = POLLIN;
+			nfds++;
+		}
+		if (nfds > 0)
+			(void)poll(pfds, (nfds_t)nfds, 16);
+		else
+			(void)poll(NULL, 0, 16);
+
+		if (mi >= 0 && (pfds[mi].revents & POLLIN)) {
+			char mbuf[64];
+			while (read(mfd, mbuf, sizeof(mbuf)) > 0)
+				;
+		}
+		if (click_ticks < 999)
+			click_ticks++;
+
+		/* Mouse handling */
+		if (nug_mouse(&dx, &dy, &mdown, &mpress)) {
+			int moved = (dx != 0 || dy != 0);
+
+			if (moved) {
+				fs_cur_hide();
+				fs_mx += dx;
+				fs_my += dy;
+				if (fs_mx < 0) fs_mx = 0;
+				if (fs_mx >= FS_W) fs_mx = FS_W - 1;
+				if (fs_my < 0) fs_my = 0;
+				if (fs_my >= FS_H) fs_my = FS_H - 1;
+
+				if (sa_view == SA_READ && sel_dragging && fs_my < SA_FOOT_Y) {
+					uint32_t off = 0;
+					if (fs_xy_to_offset(fs_mx, fs_my, &off)) {
+						uint32_t na = off < sel_anchor ? off : sel_anchor;
+						uint32_t nb = off < sel_anchor ? sel_anchor : off;
+						fs_apply_selection(na < nb, na, nb);
+					}
+				}
+				fs_cur_show();
+			}
+
+			if ((mdown && !prev_down) || mpress > 0) {
+				int dbl = (click_ticks <= 22 &&
+					   fs_mx - last_cx >= -4 && fs_mx - last_cx <= 4 &&
+					   fs_my - last_cy >= -4 && fs_my - last_cy <= 4);
+				click_ticks = 0;
+				last_cx = fs_mx;
+				last_cy = fs_my;
+
+				if (sa_view == SA_READ) {
+					if (fs_my >= SA_FOOT_Y) {
+						if (fs_mx < 64) {
+							close_book_to_library();
+							sa_view = SA_LIBRARY;
+							sa_redraw();
+						} else if (fs_mx > FS_W - 48) {
+							quit = 1;
+						}
+					} else {
+						uint32_t off = 0;
+						if (fs_xy_to_offset(fs_mx, fs_my, &off)) {
+							if (dbl) {
+								uint32_t wa = off, wb = off;
+								if (chap.text && chap.len > 0) {
+									if (wa >= chap.len) wa = chap.len - 1;
+									if (is_word_char(chap.text[wa])) {
+										while (wa > 0 && is_word_char(chap.text[wa - 1])) wa--;
+										wb = wa;
+										while (wb < chap.len && is_word_char(chap.text[wb])) wb++;
+									}
+								}
+								fs_apply_selection(wa < wb, wa, wb);
+								sel_dragging = 0;
+							} else {
+								sel_anchor = off;
+								fs_apply_selection(0, 0, 0);
+								sel_dragging = 1;
+							}
+						}
+					}
+				} else if (sa_view == SA_LIBRARY) {
+					if (fs_my < SA_HDR_H) {
+						if (fs_mx >= 290 && fs_mx <= 360) {
+							sa_prev_view = SA_LIBRARY;
+							sa_open_refresh();
+							sa_view = SA_OPEN;
+							sa_redraw();
+						} else if (fs_mx >= 366 && fs_mx <= 436) {
+							if (lib_sel >= 0 && lib_sel < nlib) {
+								bmark_remove_loc(lib_items[lib_sel].loc);
+								prefs_save();
+								lib_refresh();
+								sa_redraw();
+							}
+						} else if (fs_mx >= 442 && fs_mx <= 506) {
+							quit = 1;
+						}
+					} else if (fs_my >= SA_HDR_H + 2 && fs_my < SA_FOOT_Y) {
+						int idx = lib_top + (fs_my - SA_HDR_H - 2) / SA_ROW_H;
+						if (idx >= 0 && idx < nlib) {
+							lib_sel = idx;
+							if (dbl)
+								sa_open_book_path(lib_items[idx].loc, lib_items[idx].size);
+							else
+								sa_redraw();
+						}
+					}
+				} else if (sa_view == SA_OPEN) {
+					if (fs_my < SA_HDR_H) {
+						if (fs_mx >= 6 && fs_mx <= 56) {
+							strcpy(sa_open_dir, "/root");
+							sa_open_refresh();
+							sa_redraw();
+						} else if (fs_mx >= 62 && fs_mx <= 112) {
+							strcpy(sa_open_dir, "/tmp");
+							sa_open_refresh();
+							sa_redraw();
+						} else if (fs_mx >= 118 && fs_mx <= 152) {
+							strcpy(sa_open_dir, "/");
+							sa_open_refresh();
+							sa_redraw();
+						} else if (fs_mx >= 442 && fs_mx <= 506) {
+							sa_view = sa_prev_view;
+							sa_redraw();
+						}
+					} else if (fs_my >= SA_HDR_H + 2 && fs_my < SA_FOOT_Y) {
+						int idx = dtop + (fs_my - SA_HDR_H - 2) / SA_ROW_H;
+						if (idx >= 0 && idx < ndentries) {
+							dsel = idx;
+							if (dbl)
+								sa_open_activate();
+							else
+								sa_redraw();
+						}
+					}
+				} else if (sa_view == SA_TOC) {
+					if (fs_my < SA_HDR_H && fs_mx >= 442 && fs_mx <= 506) {
+						sa_view = SA_READ;
+						sa_redraw();
+					} else if (fs_my >= SA_HDR_H + 2 && fs_my < SA_FOOT_Y) {
+						int idx = dtop + (fs_my - SA_HDR_H - 2) / SA_ROW_H;
+						if (idx >= 0 && idx < ntoc_map) {
+							dsel = idx;
+							if (dbl) {
+								int ch = toc_map[idx];
+								sa_view = SA_READ;
+								load_chapter_at(ch, 0);
+								sa_redraw();
+							} else {
+								sa_redraw();
+							}
+						}
+					}
+				} else if (sa_view == SA_NOTES) {
+					if (fs_my < SA_HDR_H) {
+						if (fs_mx >= 366 && fs_mx <= 436 && dsel >= 0 && dsel < nnote_map) {
+							note_delete_idx(note_map[dsel]);
+							prefs_save();
+							rebuild_note_map();
+							sa_redraw();
+						} else if (fs_mx >= 442 && fs_mx <= 506) {
+							sa_view = SA_READ;
+							sa_redraw();
+						}
+					} else if (fs_my >= SA_HDR_H + 2 && fs_my < SA_FOOT_Y) {
+						int idx = dtop + (fs_my - SA_HDR_H - 2) / SA_ROW_H;
+						if (idx >= 0 && idx < nnote_map) {
+							dsel = idx;
+							if (dbl) {
+								struct note_entry ne = notes[note_map[idx]];
+								sa_view = SA_READ;
+								load_chapter_at(ne.ch, ne.off);
+								sa_redraw();
+							} else {
+								sa_redraw();
+							}
+						}
+					}
+				} else if (sa_view == SA_INFO) {
+					sa_view = SA_READ;
+					sa_redraw();
+				} else if (sa_view == SA_CONVERT) {
+					int x1 = FS_W - 36, y1 = FS_H - 84;
+					if (fs_my >= y1 - 34 && fs_my <= y1 - 12) {
+						if (fs_mx >= x1 - 94 && fs_mx <= x1 - 14) {
+							sa_do_convert();
+						} else if (fs_mx >= x1 - 180 && fs_mx <= x1 - 104) {
+							epub_close(&book);
+							bookio_close(&bio);
+							book_loaded = 0;
+							sa_need_convert = 0;
+							sa_view = SA_LIBRARY;
+							sa_redraw();
+						}
+					}
+				}
+			} else if (!mdown && prev_down) {
+				if (sa_view == SA_READ && sel_dragging) {
+					sel_dragging = 0;
+					if (sel_a == sel_b)
+						fs_apply_selection(0, 0, 0);
+				}
+			}
+			prev_down = mdown;
+		}
+
+		/* Keyboard handling */
+		if (ki >= 0 && (pfds[ki].revents & POLLIN)) {
+			struct input_event iev[16];
+			ssize_t n = read(kfd, iev, sizeof(iev));
+			int i, cnt = (int)(n / (ssize_t)sizeof(iev[0]));
+
+			for (i = 0; i < cnt && !quit; i++) {
+				unsigned short code = iev[i].code;
+				if (iev[i].type != EV_KEY || (iev[i].value != 1 && iev[i].value != 2))
+					continue;
+
+				if (sa_view == SA_READ) {
+					switch (code) {
+					case KEY_Q:
+					case KEY_ESC:
+						quit = 1;
+						break;
+					case KEY_W:
+						close_book_to_library();
+						sa_view = SA_LIBRARY;
+						sa_redraw();
+						break;
+					case KEY_SPACE:
+					case KEY_RIGHT:
+					case KEY_PAGEDOWN:
+					case KEY_J:
+						clear_selection();
+						fs_scroll_lines(rows > 2 ? rows - 1 : 1);
+						break;
+					case KEY_BACKSPACE:
+					case KEY_LEFT:
+					case KEY_PAGEUP:
+					case KEY_K:
+						clear_selection();
+						fs_scroll_lines(-(rows > 2 ? rows - 1 : 1));
+						break;
+					case KEY_DOWN:
+						fs_scroll_lines(1);
+						break;
+					case KEY_UP:
+						fs_scroll_lines(-1);
+						break;
+					case KEY_RIGHTBRACE:
+					case KEY_N: {
+						int nxt = find_next_toc_ch(cur_ch);
+						if (nxt >= 0) {
+							load_chapter_at(nxt, 0);
+							draw_fullscreen_page(NULL);
+						}
+						break;
+					}
+					case KEY_LEFTBRACE:
+					case KEY_P: {
+						int prv = find_prev_toc_ch(cur_ch);
+						if (prv >= 0) {
+							load_chapter_at(prv, 0);
+							draw_fullscreen_page(NULL);
+						}
+						break;
+					}
+					case KEY_D:
+						dark_mode = !dark_mode;
+						prefs_save();
+						draw_fullscreen_page(NULL);
+						break;
+					case KEY_C:
+						if (has_selection()) {
+							copy_selection_to_clipboard();
+							draw_fullscreen_page("Copied to clipboard");
+						}
+						break;
+					case KEY_H:
+						if (has_selection()) {
+							do_highlight_selection();
+							draw_fullscreen_page("Highlighted!");
+						}
+						break;
+					case KEY_U:
+						if (has_selection()) {
+							do_remove_highlight();
+							draw_fullscreen_page("Highlight removed");
+						}
+						break;
+					case KEY_B:
+						do_add_bookmark();
+						draw_fullscreen_page("Bookmarked!");
+						break;
+					case KEY_T: {
+						int j;
+						rebuild_toc_map();
+						dsel = 0;
+						for (j = 0; j < ntoc_map; j++) {
+							if (toc_map[j] <= cur_ch)
+								dsel = j;
+						}
+						dtop = dsel - SA_VIS / 2;
+						if (dtop < 0) dtop = 0;
+						sa_view = SA_TOC;
+						sa_redraw();
+						break;
+					}
+					case KEY_L:
+						dsel = 0;
+						dtop = 0;
+						rebuild_note_map();
+						sa_view = SA_NOTES;
+						sa_redraw();
+						break;
+					case KEY_I:
+						sa_view = SA_INFO;
+						sa_redraw();
+						break;
+					case KEY_O:
+						sa_prev_view = SA_READ;
+						sa_open_refresh();
+						sa_view = SA_OPEN;
+						sa_redraw();
+						break;
+					case KEY_1: case KEY_2: case KEY_3: case KEY_4:
+						cur_font = (int)(code - KEY_1);
+						rewrap_keep_pos();
+						prefs_save();
+						draw_fullscreen_page(NULL);
+						break;
+					}
+				} else if (sa_view == SA_LIBRARY) {
+					switch (code) {
+					case KEY_Q:
+					case KEY_ESC:
+						quit = 1;
+						break;
+					case KEY_UP:
+					case KEY_K:
+						if (lib_sel > 0) {
+							lib_sel--;
+							if (lib_sel < lib_top) lib_top = lib_sel;
+							sa_redraw();
+						}
+						break;
+					case KEY_DOWN:
+					case KEY_J:
+						if (lib_sel + 1 < nlib) {
+							lib_sel++;
+							if (lib_sel >= lib_top + SA_VIS) lib_top = lib_sel - SA_VIS + 1;
+							sa_redraw();
+						}
+						break;
+					case KEY_ENTER:
+					case KEY_SPACE:
+						if (lib_sel >= 0 && lib_sel < nlib)
+							sa_open_book_path(lib_items[lib_sel].loc, lib_items[lib_sel].size);
+						break;
+					case KEY_O:
+						sa_prev_view = SA_LIBRARY;
+						sa_open_refresh();
+						sa_view = SA_OPEN;
+						sa_redraw();
+						break;
+					case KEY_BACKSPACE:
+					case KEY_DELETE:
+						if (lib_sel >= 0 && lib_sel < nlib) {
+							bmark_remove_loc(lib_items[lib_sel].loc);
+							prefs_save();
+							lib_refresh();
+							sa_redraw();
+						}
+						break;
+					case KEY_D:
+						dark_mode = !dark_mode;
+						prefs_save();
+						sa_redraw();
+						break;
+					}
+				} else if (sa_view == SA_OPEN) {
+					switch (code) {
+					case KEY_ESC:
+					case KEY_Q:
+						sa_view = sa_prev_view;
+						sa_redraw();
+						break;
+					case KEY_UP:
+					case KEY_K:
+						if (dsel > 0) {
+							dsel--;
+							if (dsel < dtop) dtop = dsel;
+							sa_redraw();
+						}
+						break;
+					case KEY_DOWN:
+					case KEY_J:
+						if (dsel + 1 < ndentries) {
+							dsel++;
+							if (dsel >= dtop + SA_VIS) dtop = dsel - SA_VIS + 1;
+							sa_redraw();
+						}
+						break;
+					case KEY_ENTER:
+					case KEY_RIGHT:
+						sa_open_activate();
+						break;
+					case KEY_BACKSPACE:
+					case KEY_LEFT:
+						if (strcmp(sa_open_dir, "/") != 0) {
+							char *sl = strrchr(sa_open_dir, '/');
+							if (!sl || sl == sa_open_dir)
+								strcpy(sa_open_dir, "/");
+							else
+								*sl = '\0';
+							sa_open_refresh();
+							sa_redraw();
+						}
+						break;
+					case KEY_TAB:
+						if (strncmp(sa_open_dir, "/root", 5) == 0)
+							strcpy(sa_open_dir, "/tmp");
+						else if (strncmp(sa_open_dir, "/tmp", 4) == 0)
+							strcpy(sa_open_dir, "/");
+						else
+							strcpy(sa_open_dir, "/root");
+						sa_open_refresh();
+						sa_redraw();
+						break;
+					}
+				} else if (sa_view == SA_TOC) {
+					switch (code) {
+					case KEY_ESC:
+					case KEY_T:
+					case KEY_Q:
+						sa_view = SA_READ;
+						sa_redraw();
+						break;
+					case KEY_UP:
+					case KEY_K:
+						if (dsel > 0) {
+							dsel--;
+							if (dsel < dtop) dtop = dsel;
+							sa_redraw();
+						}
+						break;
+					case KEY_DOWN:
+					case KEY_J:
+						if (dsel + 1 < ntoc_map) {
+							dsel++;
+							if (dsel >= dtop + SA_VIS) dtop = dsel - SA_VIS + 1;
+							sa_redraw();
+						}
+						break;
+					case KEY_ENTER:
+					case KEY_SPACE:
+						if (dsel >= 0 && dsel < ntoc_map) {
+							int ch = toc_map[dsel];
+							sa_view = SA_READ;
+							load_chapter_at(ch, 0);
+							sa_redraw();
+						}
+						break;
+					}
+				} else if (sa_view == SA_NOTES) {
+					switch (code) {
+					case KEY_ESC:
+					case KEY_L:
+					case KEY_Q:
+						sa_view = SA_READ;
+						sa_redraw();
+						break;
+					case KEY_UP:
+					case KEY_K:
+						if (dsel > 0) {
+							dsel--;
+							if (dsel < dtop) dtop = dsel;
+							sa_redraw();
+						}
+						break;
+					case KEY_DOWN:
+					case KEY_J:
+						if (dsel + 1 < nnote_map) {
+							dsel++;
+							if (dsel >= dtop + SA_VIS) dtop = dsel - SA_VIS + 1;
+							sa_redraw();
+						}
+						break;
+					case KEY_ENTER:
+					case KEY_SPACE:
+						if (dsel >= 0 && dsel < nnote_map) {
+							struct note_entry ne = notes[note_map[dsel]];
+							sa_view = SA_READ;
+							load_chapter_at(ne.ch, ne.off);
+							sa_redraw();
+						}
+						break;
+					case KEY_BACKSPACE:
+					case KEY_DELETE:
+						if (dsel >= 0 && dsel < nnote_map) {
+							note_delete_idx(note_map[dsel]);
+							prefs_save();
+							rebuild_note_map();
+							sa_redraw();
+						}
+						break;
+					}
+				} else if (sa_view == SA_INFO) {
+					sa_view = SA_READ;
+					sa_redraw();
+				} else if (sa_view == SA_CONVERT) {
+					if (code == KEY_ENTER || code == KEY_SPACE || code == KEY_Y) {
+						sa_do_convert();
+					} else if (code == KEY_ESC || code == KEY_Q || code == KEY_N) {
+						epub_close(&book);
+						bookio_close(&bio);
+						book_loaded = 0;
+						sa_need_convert = 0;
+						sa_view = SA_LIBRARY;
+						sa_redraw();
+					}
+				}
+			}
+		}
+	}
+
+	fs_cur_hide();
+	prefs_save();
+	if (kfd >= 0) {
+		ioctl(kfd, EVIOCGRAB, 0);
+		close(kfd);
+	}
+	if (mfd >= 0)
+		close(mfd);
+	if (used_alt)
+		ioctl(fbfd, MACPLUSFB_PAGE, 0);
+	else if (fs_fb && mapped_len)
+		munmap(fs_fb, mapped_len);
+	fs_fb = NULL;
+	in_fullscreen = 0;
+
+	if (vt_fd >= 0) {
+		ioctl(vt_fd, KDSETMODE, KD_TEXT);
+		close(vt_fd);
+	}
+	if (have_term)
+		tcsetattr(0, TCSANOW, &saved_term);
+	if (fbfd >= 0) {
+		close(fbfd);
+		fbfd = -1;
+	}
+
+	epub_chapter_free(&chap);
+	layout_free(&lay);
+	epub_close(&book);
+	bookio_close(&bio);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct nug_event e;
 
-	if (nug_init() < 0)
-		return 1;
+	if (nug_init() < 0) {
+		standalone = 1;
+		return run_standalone(argc, argv);
+	}
 
 	bookio_init(&bio);
 	epub_init(&book);

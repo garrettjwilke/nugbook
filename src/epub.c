@@ -81,7 +81,15 @@ static int get_attr(const char *tag, const char *tag_end, const char *attr,
 	return -1;
 }
 
-/* Join base_dir (ending with '/' or "") + href (stripping #fragment), normalizing "../" */
+static int hex_val(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+/* Join base_dir (ending with '/' or "") + href (stripping #fragment & URL-decoding %XX), normalizing "../" */
 static void join_path(char *out, size_t cap, const char *base_dir, const char *href)
 {
 	char tmp[ZIP_MAX_NAME * 2];
@@ -90,6 +98,7 @@ static void join_path(char *out, size_t cap, const char *base_dir, const char *h
 	size_t blen = strlen(base_dir);
 	char *segs[16];
 	int nseg = 0, i;
+	size_t ti = 0, hi;
 	char *p;
 
 	if (blen + hlen + 2 >= sizeof(tmp)) {
@@ -97,8 +106,20 @@ static void join_path(char *out, size_t cap, const char *base_dir, const char *h
 		return;
 	}
 	memcpy(tmp, base_dir, blen);
-	memcpy(tmp + blen, href, hlen);
-	tmp[blen + hlen] = '\0';
+	ti = blen;
+	for (hi = 0; hi < hlen && ti + 1 < sizeof(tmp); hi++) {
+		if (href[hi] == '%' && hi + 2 < hlen) {
+			int h1 = hex_val(href[hi + 1]);
+			int h2 = hex_val(href[hi + 2]);
+			if (h1 >= 0 && h2 >= 0) {
+				tmp[ti++] = (char)((h1 << 4) | h2);
+				hi += 2;
+				continue;
+			}
+		}
+		tmp[ti++] = href[hi];
+	}
+	tmp[ti] = '\0';
 
 	/* Split by '/' and resolve '.' and '..' */
 	p = tmp;
