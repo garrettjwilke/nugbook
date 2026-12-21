@@ -8,7 +8,7 @@ CORE_SRCS := src/bookio.c src/inflate.c src/zipread.c src/epub.c src/layout.c sr
 APP_SRCS  := src/nugbook.c $(CORE_SRCS)
 APP_HDRS  := src/bookio.h src/inflate.h src/zipread.h src/epub.h src/layout.h src/epubtrim.h
 
-.PHONY: all radius app 68000 hda test trim clean
+.PHONY: all radius app 68000 68020 both hda test trim clean
 
 # Default: build 68020 Radius binary and install into HD00_nugget_linux_radius.hda
 all: hda
@@ -53,7 +53,9 @@ hda: NugBook
 	ls -lh "$(HDA_OUT)"
 
 # Stock 68000 build (runs on Mac Plus/SE/Classic, Lisa, and Radius)
-68000: $(APP_SRCS) $(APP_HDRS)
+68000: NugBook-68000
+
+NugBook-68000: $(APP_SRCS) $(APP_HDRS)
 	docker run --rm -v macplus-xtools:/home/build/x-tools -v macplus-work:/home/build/work \
 	  -v "$(abspath $(NUGGET_DIR))/userland":/userland:ro \
 	  -v "$(SRC_VOL)":/src:ro \
@@ -63,8 +65,13 @@ hda: NugBook
 	  macplus-build bash -c '\
 	    set -e; \
 	    mkdir -p /tmp/inc && /userland/nugdesk-fonts.sh /tmp/inc; \
-	    /userland/nugapp/build-app.sh /app/NugBook $(addprefix /app/,$(APP_SRCS))'
-	ls -l NugBook
+	    /userland/nugapp/build-app.sh /app/NugBook-68000 $(addprefix /app/,$(APP_SRCS))'
+	ls -l NugBook-68000
+
+68020: NugBook
+	cp -f NugBook NugBook-68020
+
+both: 68000 68020
 
 trim:
 	python3 epubtrim.py "$(SAMPLE_EPUB)" project_hail_mary_trimmed.epub --stats
