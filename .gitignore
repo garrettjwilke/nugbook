@@ -1,4 +1,6 @@
 NugBook
-NugBook.gdb
+NugBook-68000
+NugBook-68020
+*.gdb
 *.epub
 *.o
