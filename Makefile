@@ -6,7 +6,8 @@ HDA_OUT     := $(abspath $(NUGGET_DIR))/floppy/HD00_nugget_linux_radius.hda
 
 CORE_SRCS := src/bookio.c src/inflate.c src/zipread.c src/epub.c src/layout.c src/epubtrim.c
 APP_SRCS  := src/nugbook.c $(CORE_SRCS)
-APP_HDRS  := src/bookio.h src/inflate.h src/zipread.h src/epub.h src/layout.h src/epubtrim.h
+APP_HDRS  := src/bookio.h src/inflate.h src/zipread.h src/epub.h src/layout.h src/epubtrim.h \
+             $(NUGGET_DIR)/userland/nugapp/nugapp.c $(NUGGET_DIR)/userland/nugapp/nugapp.h $(NUGGET_DIR)/userland/nugapp/nugproto.h
 
 .PHONY: all radius app 68000 68020 both hda test trim clean
 

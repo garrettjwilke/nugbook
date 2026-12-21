@@ -217,6 +217,7 @@ static char status_err[64];
 static int sel_active = 0;
 static int sel_dragging = 0;
 static uint32_t sel_anchor = 0;
+static uint32_t sel_prev = 0;
 static uint32_t sel_a = 0, sel_b = 0;
 
 /* Main window geometry */
@@ -1263,6 +1264,67 @@ static int line_start_col(const struct wrap_line *wl)
 }
 
 /* Map window (x, y) to chapter byte offset. Returns 1 if inside valid text area. */
+static int nugbook_row_bounds(int row, int *c_start, int *c_end, void *ctx)
+{
+	int li = top_line + row;
+	const struct wrap_line *wl;
+
+	(void)ctx;
+	if (row < 0 || row >= rows || li < 0 || li >= lay.nlines)
+		return 0;
+	wl = &lay.lines[li];
+	if (wl->flags & (LINE_BLANK | LINE_HR))
+		return 0;
+	*c_start = line_start_col(wl);
+	*c_end = *c_start + (int)wl->len;
+	return 1;
+}
+
+static void offset_to_rc(uint32_t off, int *r_out, int *c_out)
+{
+	int r;
+
+	for (r = 0; r < rows; r++) {
+		int li = top_line + r;
+		const struct wrap_line *wl;
+		int scol;
+
+		if (li >= lay.nlines)
+			break;
+		wl = &lay.lines[li];
+		if (wl->flags & (LINE_BLANK | LINE_HR))
+			continue;
+		scol = line_start_col(wl);
+		if (off < wl->off) {
+			*r_out = r;
+			*c_out = scol;
+			return;
+		}
+		if (off <= wl->off + wl->len) {
+			*r_out = r;
+			*c_out = scol + (int)(off - wl->off);
+			return;
+		}
+	}
+	*r_out = rows > 0 ? rows - 1 : 0;
+	*c_out = cols;
+}
+
+static void hilite_offset_delta(uint32_t a, uint32_t b)
+{
+	int r0, c0, r1, c1;
+	int fw = fonts[cur_font].w;
+	int fh = fonts[cur_font].h;
+	int step_y = fh + LINE_GAP;
+
+	if (a == b || win < 0)
+		return;
+	offset_to_rc(a, &r0, &c0);
+	offset_to_rc(b, &r1, &c1);
+	nug_hilite_span(win, MX, MY, fw, fh, step_y, r0, c0, r1, c1, cols,
+			nugbook_row_bounds, NULL);
+}
+
 static int xy_to_offset(int x, int y, uint32_t *off_out)
 {
 	int fw = fonts[cur_font].w;
@@ -1646,23 +1708,19 @@ static void draw_library(void)
 
 /* ---- Reading view drawing ---- */
 
-static void draw_page_body(void)
+static void draw_page_rows(int r_start, int r_count)
 {
 	int fw = fonts[cur_font].w;
 	int fh = fonts[cur_font].h;
 	int step_y = fh + LINE_GAP;
 	int bw = cols * fw;
-	int bh = rows * step_y;
+	int bh = r_count * step_y;
 	int stride_w = (bw + 15) >> 4;
 	int need = stride_w * bh * 2;
-	int bg_pat = dark_mode ? NUG_BLACK : NUG_WHITE;
 	int r;
 
-	nug_fill(win, 0, 0, ww - SB_W, MY, bg_pat);
-	nug_fill(win, 0, MY, MX, wh - STATUS_H, bg_pat);
-	nug_fill(win, MX + bw, MY, ww - SB_W, wh - STATUS_H, bg_pat);
-	nug_fill(win, MX, MY + bh, MX + bw, wh - STATUS_H, bg_pat);
-
+	if (r_count <= 0)
+		return;
 	if (need > page_bm_bytes) {
 		free(page_bm);
 		page_bm = (unsigned short *)malloc((size_t)need);
@@ -1672,8 +1730,8 @@ static void draw_page_body(void)
 		return;
 	memset(page_bm, 0, (size_t)need);
 
-	for (r = 0; r < rows; r++) {
-		int li = top_line + r;
+	for (r = 0; r < r_count; r++) {
+		int li = top_line + r_start + r;
 		int py = r * step_y;
 
 		if (li >= lay.nlines)
@@ -1728,7 +1786,24 @@ static void draw_page_body(void)
 			page_bm[i] ^= 0xffffu;
 	}
 
-	nug_bits(win, MX, MY, bw, bh, page_bm, NUG_COPY);
+	nug_bits(win, MX, MY + r_start * step_y, bw, bh, page_bm, NUG_COPY);
+}
+
+static void draw_page_body(void)
+{
+	int fw = fonts[cur_font].w;
+	int fh = fonts[cur_font].h;
+	int step_y = fh + LINE_GAP;
+	int bw = cols * fw;
+	int bh = rows * step_y;
+	int bg_pat = dark_mode ? NUG_BLACK : NUG_WHITE;
+
+	nug_fill(win, 0, 0, ww - SB_W, MY, bg_pat);
+	nug_fill(win, 0, MY, MX, wh - STATUS_H, bg_pat);
+	nug_fill(win, MX + bw, MY, ww - SB_W, wh - STATUS_H, bg_pat);
+	nug_fill(win, MX, MY + bh, MX + bw, wh - STATUS_H, bg_pat);
+
+	draw_page_rows(0, rows);
 }
 
 static void draw_read_status(void)
@@ -2513,9 +2588,31 @@ static void scroll_lines(int delta)
 		return;
 	}
 
-	top_line += delta;
-	if (top_line < 0) top_line = 0;
-	if (top_line > max_top) top_line = max_top;
+	{
+		int old_top = top_line;
+		int d;
+
+		top_line += delta;
+		if (top_line < 0) top_line = 0;
+		if (top_line > max_top) top_line = max_top;
+		d = top_line - old_top;
+		if (d == 0)
+			return;
+		if (win >= 0 && d > -rows && d < rows) {
+			int step_y = fonts[cur_font].h + LINE_GAP;
+			int bw = cols * fonts[cur_font].w;
+			int bh = rows * step_y;
+
+			nug_scroll(win, MX, MY, MX + bw, MY + bh, 0, -d * step_y);
+			if (d > 0)
+				draw_page_rows(rows - d, d);
+			else
+				draw_page_rows(0, -d);
+			draw_scrollbar(win, 0, ww);
+			draw_read_status();
+			return;
+		}
+	}
 	draw_main();
 }
 
@@ -4996,17 +5093,21 @@ int main(int argc, char **argv)
 			{
 				uint32_t off = 0;
 				if (xy_to_offset(e.x, e.y, &off)) {
+					if (sel_active && sel_a < sel_b)
+						hilite_offset_delta(sel_a, sel_b);
 					if (e.clicks >= 2) {
 						select_word_at(off);
 						sel_dragging = 0;
+						if (sel_active && sel_a < sel_b)
+							hilite_offset_delta(sel_a, sel_b);
+						update_menus();
 					} else {
 						sel_anchor = off;
+						sel_prev = off;
 						sel_a = sel_b = off;
 						sel_active = 1;
 						sel_dragging = 1;
 					}
-					update_menus();
-					draw_main();
 				}
 			}
 			break;
@@ -5017,7 +5118,9 @@ int main(int argc, char **argv)
 			} else if (sel_dragging && view_mode == VIEW_READ) {
 				if (!nug_queued()) {
 					uint32_t off = 0;
-					if (xy_to_offset(e.x, e.y, &off)) {
+					if (xy_to_offset(e.x, e.y, &off) && off != sel_prev) {
+						hilite_offset_delta(sel_prev, off);
+						sel_prev = off;
 						if (off < sel_anchor) {
 							sel_a = off;
 							sel_b = sel_anchor;
@@ -5025,8 +5128,6 @@ int main(int argc, char **argv)
 							sel_a = sel_anchor;
 							sel_b = off;
 						}
-						update_menus();
-						draw_main();
 					}
 				}
 			}
@@ -5035,11 +5136,9 @@ int main(int argc, char **argv)
 			sb_dragging = 0;
 			if (sel_dragging) {
 				sel_dragging = 0;
-				if (sel_a == sel_b) {
+				if (sel_a == sel_b)
 					sel_active = 0;
-					update_menus();
-					draw_main();
-				}
+				update_menus();
 			}
 			break;
 		}
