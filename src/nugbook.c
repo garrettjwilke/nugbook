@@ -2847,7 +2847,7 @@ static int dlg_total_items(void)
 	return 0;
 }
 
-static void trim_progress_cb(int done, int total, int part, void *ctx)
+static int trim_progress_cb(int done, int total, int part, void *ctx)
 {
 	char msg[56], num[16];
 	(void)ctx;
@@ -2863,6 +2863,7 @@ static void trim_progress_cb(int done, int total, int part, void *ctx)
 	}
 	scat(msg, "...");
 	busy_update(msg);
+	return 0;
 }
 
 static void do_convert_and_open(const char *dst_path)

@@ -29,6 +29,12 @@ void layout_free(struct chapter_layout *L);
 /* Wrap chapter ch into L for a viewport of cols characters wide. Returns 0 on success. */
 int layout_wrap(struct chapter_layout *L, const struct epub_chapter *ch, int cols);
 
+typedef int (*layout_measure_fn)(void *ctx, const char *text, uint32_t off, uint8_t flags);
+
+/* Wrap using pixel widths from measure(). max_px is the content width in pixels. */
+int layout_wrap_px(struct chapter_layout *L, const struct epub_chapter *ch,
+		   int max_px, layout_measure_fn measure, void *ctx);
+
 /* Find the line index corresponding to byte offset off in the chapter. */
 int layout_line_for_offset(const struct chapter_layout *L, uint32_t off);
 

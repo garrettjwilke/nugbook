@@ -6,16 +6,29 @@
 
 /*
  * Returns 1 if the opened EPUB contains bloat (images, fonts, CSS, scripts,
- * oversized chapters > 56 KB) and should be optimized for NugBook; 0 if already
+ * oversized chapters > 56 KB) and should be converted; 0 if already
  * clean/trimmed.
  */
 int epub_needs_optimize(const struct epub_book *b);
 
 /*
+ * Fast path: inspect only the ZIP directory of an EPUB on disk.
+ * Returns 1 if conversion is needed, 0 if the book is already converted,
+ * or negative if the file is not a readable EPUB.
+ */
+int epub_file_needs_optimize(const char *path);
+
+/*
  * Progress callback invoked during conversion:
  * ch_done / ch_total (1-based), part (1, 2, ... for split chapters).
+ * part 0 means the chapter finished. Negative part values are packaging
+ * stages: -1 content.opf, -2 toc.ncx, -3 ZIP directory.
+ * Return 0 to continue, or nonzero to cancel conversion.
  */
-typedef void (*epub_trim_progress_fn)(int ch_done, int ch_total, int part, void *ctx);
+#define EPUB_TRIM_STAGE_OPF  (-1)
+#define EPUB_TRIM_STAGE_NCX  (-2)
+#define EPUB_TRIM_STAGE_ZIP  (-3)
+typedef int (*epub_trim_progress_fn)(int ch_done, int ch_total, int part, void *ctx);
 
 /*
  * Human-readable error description for negative return codes from epub_trim_to_file().

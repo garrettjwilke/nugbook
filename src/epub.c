@@ -35,11 +35,21 @@ static int ascii_strncasecmp(const char *a, const char *b, size_t n)
 static const char *find_ci(const char *hay, const char *end, const char *needle)
 {
 	size_t nlen = strlen(needle);
+	unsigned char first, first_alt;
 	const char *p;
 
 	if (nlen == 0)
 		return hay;
+	first = (unsigned char)needle[0];
+	first_alt = first;
+	if (first >= 'A' && first <= 'Z')
+		first = (unsigned char)(first + 32);
+	else if (first >= 'a' && first <= 'z')
+		first_alt = (unsigned char)(first - 32);
 	for (p = hay; p + nlen <= end; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c != first && c != first_alt)
+			continue;
 		if (ascii_strncasecmp(p, needle, nlen) == 0)
 			return p;
 	}

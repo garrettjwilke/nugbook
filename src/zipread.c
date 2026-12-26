@@ -35,8 +35,21 @@ void zip_init(struct zip_file *z)
 	memset(z, 0, sizeof(*z));
 }
 
+void zip_prefetch_clear(struct zip_file *z)
+{
+	int i;
+
+	if (!z || !z->pref)
+		return;
+	for (i = 0; i < z->count; i++)
+		free(z->pref[i]);
+	free(z->pref);
+	z->pref = NULL;
+}
+
 void zip_close(struct zip_file *z)
 {
+	zip_prefetch_clear(z);
 	free(z->entries);
 	z->entries = NULL;
 	z->count = 0;
@@ -157,8 +170,9 @@ int zip_find(const struct zip_file *z, const char *path)
 	return -1;
 }
 
-int zip_extract(const struct zip_file *z, int idx,
-		unsigned char *out_buf, size_t out_cap, size_t *out_len)
+int zip_extract_reuse(const struct zip_file *z, int idx,
+		      unsigned char *out_buf, size_t out_cap, size_t *out_len,
+		      unsigned char *work_buf, size_t work_cap)
 {
 	const struct zip_entry *e;
 	unsigned char lhdr[30];
@@ -181,8 +195,11 @@ int zip_extract(const struct zip_file *z, int idx,
 	data_off = e->local_off + 30u + nlen + elen;
 
 	if (e->method == 0) {
-		if (bookio_read(z->io, data_off, out_buf, e->uncomp_size) != (long)e->uncomp_size)
+		if (z->pref && z->pref[idx]) {
+			memcpy(out_buf, z->pref[idx], e->uncomp_size);
+		} else if (bookio_read(z->io, data_off, out_buf, e->uncomp_size) != (long)e->uncomp_size) {
 			return -5;
+		}
 		if (out_len)
 			*out_len = e->uncomp_size;
 		return 0;
@@ -191,22 +208,39 @@ int zip_extract(const struct zip_file *z, int idx,
 	if (e->method == 8) {
 		unsigned char *cbuf;
 		int err;
+		int owned = 0;
 
 		if (e->comp_size == 0)
 			return -6;
-		cbuf = (unsigned char *)malloc(e->comp_size);
+		if (z->pref && z->pref[idx]) {
+			cbuf = z->pref[idx];
+		} else if (work_buf && work_cap >= e->comp_size) {
+			cbuf = work_buf;
+		} else {
+			cbuf = (unsigned char *)malloc(e->comp_size);
+			owned = 1;
+		}
 		if (!cbuf)
 			return -7;
-		if (bookio_read(z->io, data_off, cbuf, e->comp_size) != (long)e->comp_size) {
-			free(cbuf);
+		if (!(z->pref && z->pref[idx]) &&
+		    bookio_read(z->io, data_off, cbuf, e->comp_size) != (long)e->comp_size) {
+			if (owned)
+				free(cbuf);
 			return -8;
 		}
 		err = nug_inflate(cbuf, e->comp_size, out_buf, out_cap, out_len);
-		free(cbuf);
+		if (owned)
+			free(cbuf);
 		return err;
 	}
 
 	return -9; /* unsupported compression method */
+}
+
+int zip_extract(const struct zip_file *z, int idx,
+		unsigned char *out_buf, size_t out_cap, size_t *out_len)
+{
+	return zip_extract_reuse(z, idx, out_buf, out_cap, out_len, NULL, 0);
 }
 
 struct zip_stream_ctx {
@@ -287,4 +321,135 @@ int zip_extract_stream(const struct zip_file *z, int idx, zip_write_fn write_cb,
 	}
 
 	return -9;
+}
+
+int zip_prefetch(struct zip_file *z, const int *idxs, int n, uint32_t budget)
+{
+	struct pref_item {
+		int idx;
+		uint32_t local_off;
+		uint32_t data_off;
+		uint32_t need;
+		uint32_t got;
+		unsigned char *buf;
+		int ready;
+	};
+	struct pref_item *items = NULL;
+	unsigned char *win = NULL;
+	uint32_t used = 0;
+	uint32_t pos = 0;
+	int nitem = 0;
+	int i, a, b;
+	const uint32_t win_cap = 65536u;
+
+	if (!z || !z->io || !z->entries || !idxs || n <= 0)
+		return -1;
+	zip_prefetch_clear(z);
+	z->pref = (unsigned char **)calloc((size_t)z->count, sizeof(unsigned char *));
+	items = (struct pref_item *)calloc((size_t)n, sizeof(struct pref_item));
+	win = (unsigned char *)malloc(win_cap);
+	if (!z->pref || !items || !win) {
+		free(items);
+		free(win);
+		return -2;
+	}
+
+	for (i = 0; i < n; i++) {
+		int idx = idxs[i];
+		const struct zip_entry *e;
+		uint32_t need;
+
+		if (idx < 0 || idx >= z->count)
+			continue;
+		e = &z->entries[idx];
+		need = e->method == 0 ? e->uncomp_size : e->comp_size;
+		if (need == 0 || used + need > budget)
+			continue;
+		items[nitem].idx = idx;
+		items[nitem].local_off = e->local_off;
+		items[nitem].need = need;
+		items[nitem].buf = (unsigned char *)malloc(need);
+		if (!items[nitem].buf)
+			break;
+		used += need;
+		nitem++;
+	}
+
+	for (a = 0; a < nitem; a++) {
+		for (b = a + 1; b < nitem; b++) {
+			if (items[b].local_off < items[a].local_off) {
+				struct pref_item tmp = items[a];
+				items[a] = items[b];
+				items[b] = tmp;
+			}
+		}
+	}
+
+	/* One sequential scan: random chapter seeks on a 9 MB triple-indirect
+	 * file are far more expensive than reading the skipped image bytes. */
+	while (pos < z->io->size) {
+		uint32_t want = win_cap;
+		long got;
+		uint32_t wend;
+
+		if (pos + want > z->io->size)
+			want = z->io->size - pos;
+		got = bookio_read(z->io, pos, win, want);
+		if (got <= 0)
+			break;
+		wend = pos + (uint32_t)got;
+
+		for (i = 0; i < nitem; i++) {
+			struct pref_item *it = &items[i];
+			if (it->got >= it->need)
+				continue;
+			if (!it->ready) {
+				unsigned char lhdr[30];
+				uint16_t nlen, elen;
+				if (it->local_off + 30u > wend)
+					continue;
+				if (it->local_off < pos) {
+					if (bookio_read(z->io, it->local_off, lhdr, 30) != 30)
+						continue;
+				} else if (it->local_off + 30u <= wend) {
+					memcpy(lhdr, win + (it->local_off - pos), 30);
+				} else {
+					continue;
+				}
+				if (lhdr[0] != 0x50 || lhdr[1] != 0x4b ||
+				    lhdr[2] != 0x03 || lhdr[3] != 0x04)
+					continue;
+				nlen = rd16(lhdr + 26);
+				elen = rd16(lhdr + 28);
+				it->data_off = it->local_off + 30u + nlen + elen;
+				it->ready = 1;
+			}
+			if (it->ready && it->data_off < wend && it->data_off + it->need > pos) {
+				uint32_t src = it->data_off > pos ? it->data_off : pos;
+				uint32_t dst = src - it->data_off;
+				uint32_t end = it->data_off + it->need;
+				uint32_t ncopy;
+
+				if (end > wend)
+					end = wend;
+				ncopy = end - src;
+				if (dst + ncopy > it->need)
+					ncopy = it->need - dst;
+				memcpy(it->buf + dst, win + (src - pos), ncopy);
+				if (dst + ncopy > it->got)
+					it->got = dst + ncopy;
+			}
+		}
+		pos = wend;
+	}
+
+	for (i = 0; i < nitem; i++) {
+		if (items[i].ready && items[i].got == items[i].need)
+			z->pref[items[i].idx] = items[i].buf;
+		else
+			free(items[i].buf);
+	}
+	free(items);
+	free(win);
+	return 0;
 }

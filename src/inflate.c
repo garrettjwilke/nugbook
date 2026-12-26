@@ -1,5 +1,6 @@
 #include "inflate.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,12 +17,19 @@
 #define FIXLCODES 288
 #define WIN_SIZE  32768u
 #define WIN_MASK  32767u
-#define IN_CHUNK  4096u
+#define IN_CHUNK  16384u
+#define FASTBITS  12
+#define FASTSIZE  (1 << FASTBITS)
+#define FASTMASK  (FASTSIZE - 1)
 
 struct huff {
 	short count[MAXBITS + 1];
 	short symbol[FIXLCODES];
+	unsigned short look[FASTSIZE]; /* 0 = miss; else (len << 9) | symbol */
 };
+
+static struct huff g_lencode;
+static struct huff g_distcode;
 
 struct inf_state {
 	/* Input (either direct buffer or streaming callback) */
@@ -43,9 +51,29 @@ struct inf_state {
 
 	void *ctx;
 
-	unsigned long bitbuf;
+	uint32_t bitbuf;
 	int bitcnt;
 };
+
+#if defined(__m68k__) || defined(__mc68000__)
+struct crisp_inf_fast {
+	const unsigned char *in;
+	uint32_t in_len;
+	uint32_t in_pos;
+	unsigned char *out;
+	uint32_t out_cap;
+	uint32_t out_pos;
+	uint32_t bitbuf;
+	int32_t bitcnt;
+	const unsigned short *ltab;
+	const unsigned short *dtab;
+	const short *lcount;
+	const short *lsym;
+	const short *dcount;
+	const short *dsym;
+};
+extern int crisp_inflate_codes(struct crisp_inf_fast *s);
+#endif
 
 static int next_byte(struct inf_state *s)
 {
@@ -64,20 +92,67 @@ static int next_byte(struct inf_state *s)
 	return (int)s->in[s->in_pos++];
 }
 
-static int bits(struct inf_state *s, int need)
+static void fill_bits(struct inf_state *s, int need)
 {
-	unsigned long val = s->bitbuf;
-
+	if (!s->read_cb) {
+		while (s->bitcnt < need && s->in_pos < s->in_len) {
+			s->bitbuf |= (uint32_t)s->in[s->in_pos++] << s->bitcnt;
+			s->bitcnt += 8;
+		}
+		while (s->bitcnt <= 24 && s->in_pos < s->in_len) {
+			s->bitbuf |= (uint32_t)s->in[s->in_pos++] << s->bitcnt;
+			s->bitcnt += 8;
+		}
+		return;
+	}
 	while (s->bitcnt < need) {
 		int b = next_byte(s);
 		if (b < 0)
-			return -1;
-		val |= (unsigned long)b << s->bitcnt;
+			return;
+		s->bitbuf |= (uint32_t)b << s->bitcnt;
 		s->bitcnt += 8;
 	}
+}
+
+static int bits(struct inf_state *s, int need)
+{
+	uint32_t val;
+
+	if (need == 0)
+		return 0;
+	if (s->bitcnt < need)
+		fill_bits(s, need);
+	if (s->bitcnt < need)
+		return -1;
+	val = s->bitbuf;
 	s->bitbuf = val >> need;
 	s->bitcnt -= need;
-	return (int)(val & ((1UL << need) - 1UL));
+	return (int)(val & ((1u << need) - 1u));
+}
+
+static int peek_bits(struct inf_state *s, int need)
+{
+	if (s->bitcnt < need)
+		fill_bits(s, need);
+	if (s->bitcnt < need)
+		return -1;
+	return (int)(s->bitbuf & ((1u << need) - 1u));
+}
+
+static void drop_bits(struct inf_state *s, int need)
+{
+	s->bitbuf >>= need;
+	s->bitcnt -= need;
+}
+
+static unsigned revbits(unsigned v, int n)
+{
+	unsigned r = 0;
+	while (n--) {
+		r = (r << 1) | (v & 1u);
+		v >>= 1;
+	}
+	return r;
 }
 
 static int flush_window(struct inf_state *s)
@@ -119,6 +194,48 @@ static int put_byte(struct inf_state *s, unsigned char c)
 	return 0;
 }
 
+static int copy_match(struct inf_state *s, int dist, int len)
+{
+	int i;
+
+	if (s->write_cb) {
+		if ((size_t)dist > s->total_out || (size_t)dist > WIN_SIZE)
+			return -7;
+		if (dist == 1) {
+			unsigned char c = s->win[(s->win_pos - 1u) & WIN_MASK];
+			for (i = 0; i < len; i++) {
+				if (put_byte(s, c) != 0)
+					return -8;
+			}
+			return 0;
+		}
+		for (i = 0; i < len; i++) {
+			unsigned char c = s->win[(s->win_pos - (size_t)dist) & WIN_MASK];
+			if (put_byte(s, c) != 0)
+				return -8;
+		}
+		return 0;
+	}
+
+	if ((size_t)dist > s->out_pos)
+		return -7;
+	if (s->out_pos + (size_t)len > s->out_cap)
+		return -8;
+	if (dist >= len) {
+		memcpy(s->out + s->out_pos, s->out + s->out_pos - (size_t)dist, (size_t)len);
+		s->out_pos += (size_t)len;
+	} else if (dist == 1) {
+		memset(s->out + s->out_pos, s->out[s->out_pos - 1], (size_t)len);
+		s->out_pos += (size_t)len;
+	} else {
+		for (i = 0; i < len; i++) {
+			s->out[s->out_pos] = s->out[s->out_pos - (size_t)dist];
+			s->out_pos++;
+		}
+	}
+	return 0;
+}
+
 static int construct(struct huff *h, const short *length, int n)
 {
 	int symbol, len, left;
@@ -128,8 +245,10 @@ static int construct(struct huff *h, const short *length, int n)
 		h->count[len] = 0;
 	for (symbol = 0; symbol < n; symbol++)
 		h->count[length[symbol]]++;
-	if (h->count[0] == n)
+	if (h->count[0] == n) {
+		memset(h->look, 0, sizeof(h->look));
 		return 0;
+	}
 
 	left = 1;
 	for (len = 1; len <= MAXBITS; len++) {
@@ -147,12 +266,45 @@ static int construct(struct huff *h, const short *length, int n)
 		if (length[symbol] != 0)
 			h->symbol[offs[length[symbol]]++] = (short)symbol;
 	}
+
+	memset(h->look, 0, sizeof(h->look));
+	{
+		int code = 0;
+		int idx = 0;
+		for (len = 1; len <= MAXBITS; len++) {
+			int k;
+			for (k = 0; k < h->count[len]; k++) {
+				int sym = h->symbol[idx++];
+				if (len <= FASTBITS) {
+					unsigned rev = revbits((unsigned)code, len);
+					unsigned fill = 1u << (FASTBITS - len);
+					unsigned f;
+					unsigned short packed = (unsigned short)((len << 9) | sym);
+					for (f = 0; f < fill; f++) {
+						unsigned slot = rev | (f << len);
+						h->look[slot] = packed;
+					}
+				}
+				code++;
+			}
+			code <<= 1;
+		}
+	}
 	return left;
 }
 
 static int decode(struct inf_state *s, const struct huff *h)
 {
 	int len, code = 0, first = 0, index = 0;
+	int peek = peek_bits(s, FASTBITS);
+
+	if (peek >= 0) {
+		unsigned short e = h->look[peek];
+		if (e != 0) {
+			drop_bits(s, e >> 9);
+			return e & 511;
+		}
+	}
 
 	for (len = 1; len <= MAXBITS; len++) {
 		int b = bits(s, 1);
@@ -177,6 +329,9 @@ static int stored(struct inf_state *s)
 	int b0, b1, b2, b3;
 	unsigned int len, nlen, i;
 
+	/* Prefetched whole bytes must go back before the stored payload. */
+	if (!s->read_cb)
+		s->in_pos -= (size_t)(s->bitcnt >> 3);
 	s->bitbuf = 0;
 	s->bitcnt = 0;
 	b0 = next_byte(s); b1 = next_byte(s);
@@ -187,6 +342,16 @@ static int stored(struct inf_state *s)
 	nlen = (unsigned int)b2 | ((unsigned int)b3 << 8);
 	if (len != (~nlen & 0xffffu))
 		return -2;
+	if (!s->write_cb) {
+		if (s->in_pos + len > s->in_len)
+			return -3;
+		if (s->out_pos + len > s->out_cap)
+			return -4;
+		memcpy(s->out + s->out_pos, s->in + s->in_pos, len);
+		s->in_pos += len;
+		s->out_pos += len;
+		return 0;
+	}
 	for (i = 0; i < len; i++) {
 		int b = next_byte(s);
 		if (b < 0)
@@ -217,6 +382,33 @@ static int codes(struct inf_state *s, const struct huff *lencode, const struct h
 		7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 	};
 
+#if defined(__m68k__) || defined(__mc68000__)
+	if (!s->write_cb && !s->read_cb) {
+		struct crisp_inf_fast f;
+		int err;
+		f.in = s->in;
+		f.in_len = (uint32_t)s->in_len;
+		f.in_pos = (uint32_t)s->in_pos;
+		f.out = s->out;
+		f.out_cap = (uint32_t)s->out_cap;
+		f.out_pos = (uint32_t)s->out_pos;
+		f.bitbuf = s->bitbuf;
+		f.bitcnt = s->bitcnt;
+		f.ltab = lencode->look;
+		f.dtab = distcode->look;
+		f.lcount = lencode->count;
+		f.lsym = lencode->symbol;
+		f.dcount = distcode->count;
+		f.dsym = distcode->symbol;
+		err = crisp_inflate_codes(&f);
+		s->in_pos = f.in_pos;
+		s->out_pos = f.out_pos;
+		s->bitbuf = f.bitbuf;
+		s->bitcnt = f.bitcnt;
+		return err;
+	}
+#endif
+
 	for (;;) {
 		int symbol = decode(s, lencode);
 		if (symbol < 0)
@@ -228,7 +420,6 @@ static int codes(struct inf_state *s, const struct huff *lencode, const struct h
 			return 0;
 		} else {
 			int len, dist, extra;
-			size_t i;
 
 			symbol -= 257;
 			if (symbol >= 29)
@@ -246,31 +437,14 @@ static int codes(struct inf_state *s, const struct huff *lencode, const struct h
 				return -6;
 			dist = dists[symbol] + extra;
 
-			if (s->write_cb) {
-				if ((size_t)dist > s->total_out || (size_t)dist > WIN_SIZE)
-					return -7;
-				for (i = 0; i < (size_t)len; i++) {
-					unsigned char c = s->win[(s->win_pos - (size_t)dist) & WIN_MASK];
-					if (put_byte(s, c) != 0)
-						return -8;
-				}
-			} else {
-				if ((size_t)dist > s->out_pos)
-					return -7;
-				if (s->out_pos + (size_t)len > s->out_cap)
-					return -8;
-				for (i = 0; i < (size_t)len; i++) {
-					s->out[s->out_pos] = s->out[s->out_pos - (size_t)dist];
-					s->out_pos++;
-				}
-			}
+			if (copy_match(s, dist, len) != 0)
+				return -8;
 		}
 	}
 }
 
 static int fixed(struct inf_state *s)
 {
-	struct huff lencode, distcode;
 	short lengths[FIXLCODES];
 	int i;
 
@@ -278,12 +452,12 @@ static int fixed(struct inf_state *s)
 	for (; i < 256; i++) lengths[i] = 9;
 	for (; i < 280; i++) lengths[i] = 7;
 	for (; i < FIXLCODES; i++) lengths[i] = 8;
-	construct(&lencode, lengths, FIXLCODES);
+	construct(&g_lencode, lengths, FIXLCODES);
 
 	for (i = 0; i < MAXDCODES; i++) lengths[i] = 5;
-	construct(&distcode, lengths, MAXDCODES);
+	construct(&g_distcode, lengths, MAXDCODES);
 
-	return codes(s, &lencode, &distcode);
+	return codes(s, &g_lencode, &g_distcode);
 }
 
 static int dynamic(struct inf_state *s)
@@ -291,7 +465,6 @@ static int dynamic(struct inf_state *s)
 	static const short order[19] = {
 		16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
 	};
-	struct huff lencode, distcode;
 	short lengths[MAXCODES];
 	int nlen, ndist, ncode, index, err;
 
@@ -315,13 +488,13 @@ static int dynamic(struct inf_state *s)
 	for (; index < 19; index++)
 		lengths[order[index]] = 0;
 
-	err = construct(&lencode, lengths, 19);
+	err = construct(&g_lencode, lengths, 19);
 	if (err != 0)
 		return -4;
 
 	index = 0;
 	while (index < nlen + ndist) {
-		int symbol = decode(s, &lencode);
+		int symbol = decode(s, &g_lencode);
 		int len, rep;
 
 		if (symbol < 0)
@@ -356,14 +529,14 @@ static int dynamic(struct inf_state *s)
 	if (lengths[256] == 0)
 		return -9;
 
-	err = construct(&lencode, lengths, nlen);
-	if (err < 0 || (err > 0 && nlen - lencode.count[0] != 1))
+	err = construct(&g_lencode, lengths, nlen);
+	if (err < 0 || (err > 0 && nlen - g_lencode.count[0] != 1))
 		return -10;
-	err = construct(&distcode, lengths + nlen, ndist);
-	if (err < 0 || (err > 0 && ndist - distcode.count[0] != 1))
+	err = construct(&g_distcode, lengths + nlen, ndist);
+	if (err < 0 || (err > 0 && ndist - g_distcode.count[0] != 1))
 		return -11;
 
-	return codes(s, &lencode, &distcode);
+	return codes(s, &g_lencode, &g_distcode);
 }
 
 static int run_blocks(struct inf_state *s)

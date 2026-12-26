@@ -36,17 +36,27 @@ static int push_line(struct chapter_layout *L, uint32_t off, uint16_t len, uint8
 	return 0;
 }
 
-int layout_wrap(struct chapter_layout *L, const struct epub_chapter *ch, int cols)
+static int char_units(void *ctx, const char *text, uint32_t off, uint8_t flags)
+{
+	(void)ctx;
+	(void)text;
+	(void)off;
+	(void)flags;
+	return 1;
+}
+
+static int layout_wrap_units(struct chapter_layout *L, const struct epub_chapter *ch,
+			     int max_units, int quote_cut, layout_measure_fn measure, void *ctx)
 {
 	uint32_t p = 0;
 
-	if (cols < 10)
-		cols = 10;
 	L->nlines = 0;
-	L->cols = cols;
+	L->cols = max_units;
 
 	if (!ch || !ch->text || ch->len == 0)
 		return 0;
+	if (!measure)
+		measure = char_units;
 
 	while (p < ch->len) {
 		char c = ch->text[p];
@@ -80,59 +90,82 @@ int layout_wrap(struct chapter_layout *L, const struct epub_chapter *ch, int col
 			continue;
 		}
 
-		/* Start of a wrapped line */
 		{
 			uint8_t flags = 0;
-			int max_w = cols;
+			int max_w = max_units;
 			uint32_t start = p;
 			uint32_t last_space = 0;
 			int has_space = 0;
 			int w = 0;
 
-			if (ch->style[start] & STY_HEADING)
+			if (ch->style && (ch->style[start] & STY_HEADING))
 				flags |= LINE_HEADING;
-			if (ch->style[start] & STY_QUOTE) {
+			if (ch->style && (ch->style[start] & STY_QUOTE)) {
 				flags |= LINE_QUOTE;
-				max_w = cols > 14 ? cols - 4 : cols;
+				if (max_units > quote_cut)
+					max_w = max_units - quote_cut;
 			}
 
 			while (p < ch->len) {
 				char ch_c = ch->text[p];
+				int cw;
+
 				if (ch_c == CH_PARA || ch_c == CH_BR || ch_c == CH_HR)
 					break;
 				if (ch_c == ' ') {
 					last_space = p;
 					has_space = 1;
 				}
-				if (w >= max_w) {
-					if (has_space && last_space > start) {
+				cw = measure(ctx, ch->text, p, flags);
+				if (cw < 1)
+					cw = 1;
+				if (w > 0 && w + cw > max_w) {
+					if (has_space && last_space > start)
 						p = last_space;
-					}
 					break;
 				}
 				p++;
-				w++;
+				w += cw;
 			}
 
 			{
 				uint32_t end = p;
 				while (end > start && ch->text[end - 1] == ' ')
 					end--;
+				if (end == start && p < ch->len &&
+				    ch->text[p] != CH_PARA && ch->text[p] != CH_BR &&
+				    ch->text[p] != CH_HR) {
+					end = start + 1;
+					p = end;
+				}
 				if (push_line(L, start, (uint16_t)(end - start), flags) != 0)
 					return -1;
 			}
 
-			/* Skip breaking space */
 			if (p < ch->len && ch->text[p] == ' ')
 				p++;
 		}
 	}
 
-	/* Trim trailing blank lines */
 	while (L->nlines > 0 && (L->lines[L->nlines - 1].flags & LINE_BLANK))
 		L->nlines--;
 
 	return 0;
+}
+
+int layout_wrap(struct chapter_layout *L, const struct epub_chapter *ch, int cols)
+{
+	if (cols < 10)
+		cols = 10;
+	return layout_wrap_units(L, ch, cols, 4, char_units, NULL);
+}
+
+int layout_wrap_px(struct chapter_layout *L, const struct epub_chapter *ch,
+		   int max_px, layout_measure_fn measure, void *ctx)
+{
+	if (max_px < 24)
+		max_px = 24;
+	return layout_wrap_units(L, ch, max_px, 16, measure, ctx);
 }
 
 int layout_line_for_offset(const struct chapter_layout *L, uint32_t off)

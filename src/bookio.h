@@ -12,10 +12,18 @@ struct book_io {
 	int nruns; /* 0 => plain file on fd; >0 => 512-byte block extents on raw dev fd */
 	uint32_t run_start[BOOKIO_MAX_RUNS];
 	uint32_t run_count[BOOKIO_MAX_RUNS];
+	unsigned char *cache;
+	uint32_t cache_off;
+	uint32_t cache_len;
+	uint32_t cache_cap;
 };
 
 void bookio_init(struct book_io *io);
 int bookio_open_file(struct book_io *io, const char *path);
+/* Load the whole file into RAM when it fits in budget bytes. Returns 1 if cached. */
+int bookio_cache_all(struct book_io *io, uint32_t budget);
+/* Grow the read cache when extra RAM is available. */
+int bookio_set_cache(struct book_io *io, uint32_t cache_bytes);
 int bookio_open_extents(struct book_io *io, const char *dev_path,
 			uint32_t file_size,
 			const uint32_t *starts, const uint32_t *counts, int nruns);

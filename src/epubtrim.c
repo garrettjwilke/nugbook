@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
+
 /* ---- Small helpers (no stdio) ---- */
 
 static int ends_ci(const char *s, const char *suf)
@@ -84,13 +85,36 @@ static void crc32_init_table(uint32_t *tab)
 	}
 }
 
+#if defined(__m68k__) || defined(__mc68000__)
+extern uint32_t crisp_crc32_ieee(const uint32_t *tab, const unsigned char *data, size_t len);
+extern size_t crisp_scan_until(const unsigned char *p, size_t n, unsigned char c);
+#endif
+
 static uint32_t crc32_calc(const uint32_t *tab, const unsigned char *data, size_t len)
 {
+#if defined(__m68k__) || defined(__mc68000__)
+	return crisp_crc32_ieee(tab, data, len);
+#else
 	uint32_t crc = 0xffffffffu;
 	size_t i;
 	for (i = 0; i < len; i++)
 		crc = tab[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
 	return crc ^ 0xffffffffu;
+#endif
+}
+
+static size_t scan_until(const unsigned char *p, size_t n, unsigned char c)
+{
+#if defined(__m68k__) || defined(__mc68000__)
+	return crisp_scan_until(p, n, c);
+#else
+	size_t i;
+	for (i = 0; i < n; i++) {
+		if (p[i] == c)
+			return i;
+	}
+	return n;
+#endif
 }
 
 const char *epub_trim_strerror(int err)
@@ -107,6 +131,7 @@ const char *epub_trim_strerror(int err)
 	case -10:
 	case -11: return "Disk write error";
 	case -8:  return "No readable chapters found";
+	case -12: return "Cancelled";
 	default:  return "Conversion error";
 	}
 }
@@ -137,6 +162,46 @@ int epub_needs_optimize(const struct epub_book *b)
 	return 0;
 }
 
+int epub_file_needs_optimize(const char *path)
+{
+	struct book_io io;
+	struct zip_file zip;
+	int i;
+	int need = 0;
+
+	if (!path || !path[0])
+		return -1;
+	bookio_init(&io);
+	zip_init(&zip);
+	if (bookio_open_file(&io, path) != 0)
+		return -1;
+	if (zip_open(&zip, &io) != 0) {
+		bookio_close(&io);
+		return -1;
+	}
+	for (i = 0; i < zip.count; i++) {
+		const char *n = zip.entries[i].name;
+		if (ends_ci(n, ".jpg") || ends_ci(n, ".jpeg") ||
+		    ends_ci(n, ".png") || ends_ci(n, ".gif") ||
+		    ends_ci(n, ".webp") || ends_ci(n, ".svg") ||
+		    ends_ci(n, ".otf") || ends_ci(n, ".ttf") ||
+		    ends_ci(n, ".woff") || ends_ci(n, ".woff2") ||
+		    ends_ci(n, ".css") || ends_ci(n, ".mp3") ||
+		    ends_ci(n, ".mp4") || ends_ci(n, ".js")) {
+			need = 1;
+			break;
+		}
+		if ((ends_ci(n, ".xhtml") || ends_ci(n, ".html") || ends_ci(n, ".htm")) &&
+		    zip.entries[i].uncomp_size > 57344u) {
+			need = 1;
+			break;
+		}
+	}
+	zip_close(&zip);
+	bookio_close(&io);
+	return need;
+}
+
 /* ---- Minimal ZIP STORE writer ---- */
 
 #define OUT_MAX_ENTRIES 320
@@ -148,23 +213,63 @@ struct out_zentry {
 	uint32_t local_off;
 };
 
+#define OZ_WBUF 32768u
+
 struct out_zip {
 	int fd;
 	uint32_t pos;
 	struct out_zentry *entries;
 	uint32_t *crc_tab;
 	int count;
+	unsigned char *wbuf;
+	size_t wlen;
+	size_t wcap;
 };
 
-static int oz_write_all(int fd, const void *buf, size_t len)
+static int oz_flush(struct out_zip *oz)
 {
-	const unsigned char *p = (const unsigned char *)buf;
+	const unsigned char *p;
+	size_t len;
+
+	if (!oz->wbuf || oz->wlen == 0)
+		return 0;
+	p = oz->wbuf;
+	len = oz->wlen;
 	while (len > 0) {
-		ssize_t w = write(fd, p, len);
+		ssize_t w = write(oz->fd, p, len);
 		if (w <= 0)
 			return -1;
 		p += w;
 		len -= (size_t)w;
+	}
+	oz->wlen = 0;
+	return 0;
+}
+
+static int oz_write_all(struct out_zip *oz, const void *buf, size_t len)
+{
+	const unsigned char *p = (const unsigned char *)buf;
+
+	if (!oz->wbuf || oz->wcap == 0) {
+		while (len > 0) {
+			ssize_t w = write(oz->fd, p, len);
+			if (w <= 0)
+				return -1;
+			p += w;
+			len -= (size_t)w;
+		}
+		return 0;
+	}
+
+	while (len > 0) {
+		size_t space = oz->wcap - oz->wlen;
+		size_t n = len < space ? len : space;
+		memcpy(oz->wbuf + oz->wlen, p, n);
+		oz->wlen += n;
+		p += n;
+		len -= n;
+		if (oz->wlen == oz->wcap && oz_flush(oz) != 0)
+			return -1;
 	}
 	return 0;
 }
@@ -194,9 +299,9 @@ static int oz_add(struct out_zip *oz, const char *name, const void *data, size_t
 	e->size = (uint32_t)len;
 	e->local_off = oz->pos;
 
-	if (oz_write_all(oz->fd, lhdr, 30) != 0) return -1;
-	if (oz_write_all(oz->fd, name, nlen) != 0) return -1;
-	if (len > 0 && oz_write_all(oz->fd, data, len) != 0) return -1;
+	if (oz_write_all(oz, lhdr, 30) != 0) return -1;
+	if (oz_write_all(oz, name, nlen) != 0) return -1;
+	if (len > 0 && oz_write_all(oz, data, len) != 0) return -1;
 	oz->pos += 30u + (uint32_t)nlen + (uint32_t)len;
 	return 0;
 }
@@ -224,8 +329,8 @@ static int oz_finish(struct out_zip *oz)
 		wr16(chdr + 28, (uint16_t)nlen);
 		wr32(chdr + 42, e->local_off);
 
-		if (oz_write_all(oz->fd, chdr, 46) != 0) return -1;
-		if (oz_write_all(oz->fd, e->name, nlen) != 0) return -1;
+		if (oz_write_all(oz, chdr, 46) != 0) return -1;
+		if (oz_write_all(oz, e->name, nlen) != 0) return -1;
 		cd_size += 46u + (uint32_t)nlen;
 	}
 
@@ -236,7 +341,9 @@ static int oz_finish(struct out_zip *oz)
 	wr32(eocd + 12, cd_size);
 	wr32(eocd + 16, cd_start);
 
-	return oz_write_all(oz->fd, eocd, 22);
+	if (oz_write_all(oz, eocd, 22) != 0)
+		return -1;
+	return oz_flush(oz);
 }
 
 /* ---- Fixed-buffer helpers ---- */
@@ -386,8 +493,11 @@ static int sc_emit_chunk(struct stream_cleaner *sc)
 		strcat(full_label, ")");
 	}
 
-	if (sc->part > 1 && sc->progress)
-		sc->progress(sc->ch_idx, sc->ch_total, sc->part, sc->prog_ctx);
+	if (sc->part > 1 && sc->progress &&
+	    sc->progress(sc->ch_idx, sc->ch_total, sc->part, sc->prog_ctx) != 0) {
+		sc->write_err = -12;
+		return -1;
+	}
 
 	fmt_ch_name(fname, *sc->nmetas + 1);
 
@@ -510,6 +620,56 @@ static void sc_append_char(struct stream_cleaner *sc, unsigned char c, int escap
 		sc_flush_block(sc);
 }
 
+static void sc_append_text(struct stream_cleaner *sc, const unsigned char *s, size_t n)
+{
+	size_t i = 0;
+
+	while (i < n) {
+		unsigned char c = s[i];
+		size_t j;
+
+		if (c == '\r' || c == '\n' || c == '\t' || c == ' ' || c < 32) {
+			sc_append_char(sc, c, 0);
+			i++;
+			continue;
+		}
+
+		j = i + 1;
+		while (j < n && s[j] > 32)
+			j++;
+
+		if (!sc->cur_tag[0]) {
+			if (sc->heading_depth > 0) strcpy(sc->cur_tag, sc->heading_tag);
+			else if (sc->quote_depth > 0) strcpy(sc->cur_tag, "blockquote");
+			else strcpy(sc->cur_tag, "p");
+		}
+		sc_sync_inline(sc);
+		while (i < j) {
+			size_t room = (BLOCK_CAP - 128u) - sc->cur.len;
+			size_t take = j - i;
+			if (room == 0) {
+				sc_flush_block(sc);
+				if (!sc->cur_tag[0]) {
+					if (sc->heading_depth > 0) strcpy(sc->cur_tag, sc->heading_tag);
+					else if (sc->quote_depth > 0) strcpy(sc->cur_tag, "blockquote");
+					else strcpy(sc->cur_tag, "p");
+				}
+				sc_sync_inline(sc);
+				room = (BLOCK_CAP - 128u) - sc->cur.len;
+			}
+			if (take > room)
+				take = room;
+			if (sc->cur.len + take + 1 < sc->cur.cap) {
+				memcpy(sc->cur.data + sc->cur.len, s + i, take);
+				sc->cur.len += take;
+				sc->cur.data[sc->cur.len] = '\0';
+				sc->cur_has_text = 1;
+			}
+			i += take;
+		}
+	}
+}
+
 static void sc_process_tag(struct stream_cleaner *sc)
 {
 	const char *p = sc->tagbuf;
@@ -605,29 +765,39 @@ static void sc_process_tag(struct stream_cleaner *sc)
 static int sc_feed_cb(const unsigned char *buf, size_t len, void *ctx)
 {
 	struct stream_cleaner *sc = (struct stream_cleaner *)ctx;
-	size_t i;
+	size_t i = 0;
 
 	if (sc->write_err)
 		return -1;
 
-	for (i = 0; i < len; i++) {
-		unsigned char c = buf[i];
+	while (i < len) {
 		if (sc->in_tag) {
-			if (c == '>') {
-				sc->tagbuf[sc->taglen] = '\0';
-				sc_process_tag(sc);
-				sc->in_tag = 0;
-				sc->taglen = 0;
-				if (sc->write_err)
-					return -1;
-			} else if (sc->taglen + 1 < sizeof(sc->tagbuf)) {
-				sc->tagbuf[sc->taglen++] = (char)c;
+			size_t n = scan_until(buf + i, len - i, '>');
+			size_t k;
+			for (k = 0; k < n; k++) {
+				if (sc->taglen + 1 < sizeof(sc->tagbuf))
+					sc->tagbuf[sc->taglen++] = (char)buf[i + k];
 			}
-		} else if (c == '<') {
+			i += n;
+			if (i >= len)
+				break;
+			sc->tagbuf[sc->taglen] = '\0';
+			sc_process_tag(sc);
+			sc->in_tag = 0;
+			sc->taglen = 0;
+			i++;
+			if (sc->write_err)
+				return -1;
+		} else {
+			size_t n = scan_until(buf + i, len - i, '<');
+			if (sc->skip_depth == 0 && (!sc->saw_body || sc->in_body))
+				sc_append_text(sc, buf + i, n);
+			i += n;
+			if (i >= len)
+				break;
 			sc->in_tag = 1;
 			sc->taglen = 0;
-		} else if (sc->skip_depth == 0 && (!sc->saw_body || sc->in_body)) {
-			sc_append_char(sc, c, 0);
+			i++;
 		}
 	}
 	return sc->write_err ? -1 : 0;
@@ -643,6 +813,10 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	struct stream_cleaner sc;
 	char *chunk_mem = NULL;
 	char *cur_mem = NULL;
+	unsigned char *plain_mem = NULL;
+	unsigned char *comp_mem = NULL;
+	uint32_t max_plain = 0;
+	uint32_t max_comp = 0;
 	int nmetas = 0;
 	int i, err = 0;
 
@@ -659,6 +833,9 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	metas = (struct out_ch_meta *)calloc(EPUB_MAX_CHAPTERS, sizeof(struct out_ch_meta));
 	chunk_mem = (char *)malloc(CHUNK_CAP);
 	cur_mem = (char *)malloc(BLOCK_CAP);
+	oz.wcap = OZ_WBUF;
+	oz.wbuf = (unsigned char *)malloc(OZ_WBUF);
+	oz.wlen = 0;
 
 	if (!oz.entries || !oz.crc_tab || !metas || !chunk_mem || !cur_mem) {
 		err = -3;
@@ -666,6 +843,72 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	}
 	crc32_init_table(oz.crc_tab);
 
+	/* Use as much free RAM as is safe: keep a reserve for the desktop and
+	 * kernel, then cache chapter payloads and raise working buffers. */
+	{
+		uint32_t budget = 768u * 1024u;
+		uint32_t plain_cap = 512u * 1024u;
+		int *idxs = NULL;
+		int nidx = 0;
+#if defined(__m68k__) || defined(__mc68000__)
+		{
+			extern int meminfo(void *out);
+			struct {
+				uint32_t total_bytes, used_bytes, free_bytes, alloc_count;
+			} mi;
+			if (meminfo(&mi) == 0 && mi.free_bytes > 384u * 1024u)
+				budget = mi.free_bytes - 256u * 1024u;
+		}
+#else
+		budget = 8u * 1024u * 1024u;
+#endif
+		if (budget > 192u * 1024u) {
+			uint32_t want = 65536u;
+			unsigned char *bigger;
+			if (budget > 512u * 1024u)
+				want = 131072u;
+			bigger = (unsigned char *)malloc(want);
+			if (bigger) {
+				free(oz.wbuf);
+				oz.wbuf = bigger;
+				oz.wcap = want;
+			}
+		}
+		if (budget > 1024u * 1024u)
+			plain_cap = budget / 3u;
+
+		for (i = 0; i < b->nchapters; i++) {
+			int zidx = zip_find(&b->zip, b->chapters[i].path);
+			if (zidx < 0)
+				continue;
+			if (b->zip.entries[zidx].uncomp_size > max_plain)
+				max_plain = b->zip.entries[zidx].uncomp_size;
+			if (b->zip.entries[zidx].comp_size > max_comp)
+				max_comp = b->zip.entries[zidx].comp_size;
+		}
+		if (max_plain > 0 && max_plain < plain_cap) {
+			plain_mem = (unsigned char *)malloc(max_plain + 1u);
+			if (max_comp > 0)
+				comp_mem = (unsigned char *)malloc(max_comp);
+			if (!plain_mem) {
+				free(comp_mem);
+				comp_mem = NULL;
+			}
+		}
+
+		idxs = (int *)malloc(sizeof(int) * (size_t)(b->nchapters > 0 ? b->nchapters : 1));
+		if (idxs) {
+			uint32_t pref_budget = budget / 2u;
+			for (i = 0; i < b->nchapters; i++) {
+				int zidx = zip_find(&b->zip, b->chapters[i].path);
+				if (zidx >= 0)
+					idxs[nidx++] = zidx;
+			}
+			if (nidx > 0)
+				zip_prefetch((struct zip_file *)&b->zip, idxs, nidx, pref_budget);
+			free(idxs);
+		}
+	}
 	/* 1. mimetype (must be first, uncompressed) */
 	if (oz_add(&oz, "mimetype", "application/epub+zip", 20) != 0) {
 		err = -4; goto fail;
@@ -689,8 +932,10 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	for (i = 0; i < b->nchapters; i++) {
 		int zidx = zip_find(&b->zip, b->chapters[i].path);
 
-		if (progress)
-			progress(i + 1, b->nchapters, 1, ctx);
+		if (progress && progress(i + 1, b->nchapters, 1, ctx) != 0) {
+			err = -12;
+			goto fail;
+		}
 
 		if (zidx < 0 || b->zip.entries[zidx].uncomp_size == 0)
 			continue;
@@ -714,13 +959,31 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 		sc.cur.data[0] = '\0';
 		strcpy(sc.heading_tag, "h1");
 
-		if (zip_extract_stream(&b->zip, zidx, sc_feed_cb, &sc) != 0) {
+		if (plain_mem && b->zip.entries[zidx].uncomp_size <= max_plain) {
+			size_t got = 0;
+			if (zip_extract_reuse(&b->zip, zidx, plain_mem, max_plain, &got,
+					      comp_mem, max_comp) != 0) {
+				continue;
+			}
+			if (progress && progress(i + 1, b->nchapters, sc.part, ctx) != 0) {
+				err = -12;
+				goto fail;
+			}
+			if (sc_feed_cb(plain_mem, got, &sc) != 0) {
+				if (sc.write_err) { err = sc.write_err; goto fail; }
+			}
+			if (sc.write_err) { err = sc.write_err; goto fail; }
+		} else if (zip_extract_stream(&b->zip, zidx, sc_feed_cb, &sc) != 0) {
 			if (sc.write_err) { err = sc.write_err; goto fail; }
 			continue;
 		}
 		sc_flush_block(&sc);
 		sc_emit_chunk(&sc);
 		if (sc.write_err) { err = sc.write_err; goto fail; }
+		if (progress && progress(i + 1, b->nchapters, 0, ctx) != 0) {
+			err = -12;
+			goto fail;
+		}
 	}
 
 	if (nmetas == 0) {
@@ -729,6 +992,10 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	}
 
 	/* 4. content.opf (reusing chunk_mem — zero extra malloc!) */
+	if (progress && progress(b->nchapters, b->nchapters, EPUB_TRIM_STAGE_OPF, ctx) != 0) {
+		err = -12;
+		goto fail;
+	}
 	{
 		struct fbuf opf;
 		char num[16];
@@ -769,6 +1036,10 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	}
 
 	/* 5. toc.ncx (reusing chunk_mem — only emit real source chapters, never internal split chunks!) */
+	if (progress && progress(b->nchapters, b->nchapters, EPUB_TRIM_STAGE_NCX, ctx) != 0) {
+		err = -12;
+		goto fail;
+	}
 	{
 		struct fbuf ncx;
 		char num[16];
@@ -805,12 +1076,20 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 	}
 
 	/* 6. Central Directory + EOCD */
+	if (progress && progress(b->nchapters, b->nchapters, EPUB_TRIM_STAGE_ZIP, ctx) != 0) {
+		err = -12;
+		goto fail;
+	}
 	if (oz_finish(&oz) != 0) {
 		err = -11;
 		goto fail;
 	}
 
 	close(oz.fd);
+	zip_prefetch_clear((struct zip_file *)&b->zip);
+	free(comp_mem);
+	free(plain_mem);
+	free(oz.wbuf);
 	free(cur_mem);
 	free(chunk_mem);
 	free(metas);
@@ -821,6 +1100,10 @@ int epub_trim_to_file(const struct epub_book *b, const char *out_path,
 fail:
 	if (oz.fd >= 0) close(oz.fd);
 	unlink(out_path);
+	zip_prefetch_clear((struct zip_file *)&b->zip);
+	free(comp_mem);
+	free(plain_mem);
+	free(oz.wbuf);
 	free(cur_mem);
 	free(chunk_mem);
 	free(metas);
