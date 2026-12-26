@@ -88,6 +88,7 @@ static void crc32_init_table(uint32_t *tab)
 #if defined(__m68k__) || defined(__mc68000__)
 extern uint32_t crisp_crc32_ieee(const uint32_t *tab, const unsigned char *data, size_t len);
 extern size_t crisp_scan_until(const unsigned char *p, size_t n, unsigned char c);
+extern size_t crisp_scan_text_run(const unsigned char *p, size_t n);
 #endif
 
 static uint32_t crc32_calc(const uint32_t *tab, const unsigned char *data, size_t len)
@@ -634,9 +635,13 @@ static void sc_append_text(struct stream_cleaner *sc, const unsigned char *s, si
 			continue;
 		}
 
+#if defined(__m68k__) || defined(__mc68000__)
+		j = i + crisp_scan_text_run(s + i, n - i);
+#else
 		j = i + 1;
 		while (j < n && s[j] > 32)
 			j++;
+#endif
 
 		if (!sc->cur_tag[0]) {
 			if (sc->heading_depth > 0) strcpy(sc->cur_tag, sc->heading_tag);
